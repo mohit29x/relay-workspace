@@ -90,7 +90,7 @@ test("streams an Ollama response and keeps the conversation after reload", async
 
 test("runs Gemma in the browser without a configured provider", async ({ page }) => {
   test.skip(process.env.TEST_BROWSER_AI !== "1", "Set TEST_BROWSER_AI=1 to download and run the browser model.");
-  test.setTimeout(420_000);
+  test.setTimeout(660_000);
   const expectedDevice = process.env.TEST_BROWSER_AI_DEVICE;
   if (expectedDevice === "wasm") {
     await page.route("**/ort-wasm-simd-threaded.asyncify.*", (route) => route.abort());
@@ -98,10 +98,13 @@ test("runs Gemma in the browser without a configured provider", async ({ page })
   await register(page, "Jordan");
   await page.getByRole("button", { name: "Use Browser AI" }).click();
   await page.getByRole("textbox", { name: "Message Relay" }).fill("Reply with just the word hello.");
+  const error = page.locator(".form-error");
   const browserTurn = page.waitForResponse((response) =>
-    response.request().method() === "POST" && response.url().endsWith("/browser"), { timeout: 255_000 });
+    response.request().method() === "POST" && response.url().endsWith("/browser"), { timeout: 615_000 });
   await page.getByRole("button", { name: "Send message" }).click();
-  const prepared = await browserTurn;
+  const prepared = await Promise.race([browserTurn, error.waitFor({ timeout: 615_000 }).then(async () => {
+    throw new Error(await error.innerText());
+  })]);
   expect(prepared.status()).toBe(201);
   const device = prepared.request().postDataJSON().device;
   expect(["wasm", "webgpu"]).toContain(device);
@@ -110,7 +113,6 @@ test("runs Gemma in the browser without a configured provider", async ({ page })
 
   const reply = page.getByRole("article", { name: "Assistant response" });
   const regeneration = page.getByRole("button", { name: "Regenerate response" });
-  const error = page.locator(".form-error");
   await expect(regeneration.or(error).first()).toBeVisible({ timeout: 395_000 });
   await expect(error).toHaveCount(0);
   await expect(reply.getByText("Gemma 3 270M", { exact: true })).toBeVisible();

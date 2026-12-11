@@ -197,7 +197,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     let device: BrowserDevice | null = null;
     try {
       if (local && controller) {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]);
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]);
         device = await local.load(
           signal,
           (percent) => setNotice(percent < 100 ? `Downloading Gemma… ${percent}%` : "Starting Gemma…"),
@@ -263,7 +263,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         setNotice("Generation stopped.");
       } else {
         setNotice("");
-        setError(errorText(cause));
+        setError(local && cause instanceof DOMException && cause.name === "TimeoutError"
+          ? "Gemma took too long to download or start. Try again."
+          : errorText(cause));
       }
     }
     finally {
