@@ -42,8 +42,10 @@ export type UsageEvent = {
 };
 export type Usage = { days: number; totals: Totals; models: (Totals & { provider: string; model: string })[]; events: UsageEvent[] };
 export type Route = { provider: string; model: string; fallback: boolean };
-export type Generate = {
+export type Turn = {
   action: "send" | "edit" | "regenerate"; content?: string; message_id?: string; document_ids?: string[];
+};
+export type Generate = Turn & {
   automatic: boolean; provider_id?: string; model?: string;
 };
 export type StreamEvent =

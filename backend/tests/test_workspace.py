@@ -283,6 +283,74 @@ def test_context_transfer_isolation_and_usage():
     run(exercise())
 
 
+def test_browser_turns_transfer_context_and_save_once():
+    settings = integration_settings()
+
+    def provider(_request):
+        pytest.fail("Browser AI should never send a provider request.")
+
+    async def exercise():
+        app = create_app(settings, transport=httpx.MockTransport(provider))
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                await register(owner, "Browser owner")
+                await register(other, "Different user")
+                project = response_json(await owner.post("/api/projects", json={
+                    "name": "Library", "instructions": "Use the library release notes.",
+                }), 201)
+                thread = response_json(await owner.post("/api/conversations", json={"project_id": project["id"]}), 201)
+                path = f"/api/conversations/{thread['id']}"
+                document = response_json(await owner.post(
+                    "/api/documents", data={"project_id": project["id"], "conversation_id": thread["id"]},
+                    files={"file": ("release.txt", b"The library reopens on Tuesday.", "text/plain")},
+                ), 201)
+                payload = {"content": "Remember that the library reopens on Tuesday.", "document_ids": [document["id"]]}
+                assert (await owner.post(f"{path}/generate", json=payload)).status_code == 422
+                assert response_json(await owner.get(path))["messages"] == []
+
+                turn = response_json(await owner.post(f"{path}/browser", json=payload), 201)
+                assert "Use the library release notes" in turn["system"] and "reopens on Tuesday" in turn["system"]
+                assert turn["messages"][-1] == {"role": "user", "content": payload["content"]}
+                assert (await owner.post(f"{path}/browser", json=payload)).status_code == 409
+
+                finish = f"{path}/browser/{turn['generation_id']}"
+                result = {"status": "complete", "content": "The library reopens on Tuesday. [D1]"}
+                assert (await other.put(finish, json=result)).status_code == 404
+                saved = response_json(await owner.put(finish, json=result))["message"]
+                assert saved["content"] == result["content"] and saved["provider"] == "Browser AI"
+                assert saved["sources"][0]["document_id"] == document["id"]
+                assert response_json(await owner.put(finish, json=result))["message"] == saved
+                assert response_json(await owner.get("/api/usage"))["totals"]["requests"] == 1
+                assert any("reopens on Tuesday" in item["content"]
+                           for item in response_json(await owner.get("/api/memories")))
+
+                followup = response_json(await owner.post(f"{path}/browser", json={
+                    "content": "When does the library reopen?",
+                }), 201)
+                assert {"role": "assistant", "content": saved["content"]} in followup["messages"]
+                assert response_json(await owner.post(f"{path}/stop"))["stopping"]
+                stopped = response_json(await owner.put(f"{path}/browser/{followup['generation_id']}", json=result))
+                assert stopped == {"status": "stopped", "message": None}
+                chat = response_json(await owner.get(path))
+                assert len(chat["messages"]) == 3 and not chat["generation_active"]
+
+                edited = response_json(await owner.post(f"{path}/browser", json={
+                    "action": "edit", "message_id": chat["messages"][-1]["id"], "content": "Quote the notes.",
+                }), 201)
+                partial = response_json(await owner.put(f"{path}/browser/{edited['generation_id']}", json={
+                    "status": "stopped", "content": "The library",
+                }))["message"]
+                assert partial["content"] == "The library" and partial["status"] == "stopped"
+                totals = response_json(await owner.get("/api/usage"))["totals"]
+                assert totals["requests"] == 3 and totals["estimated_cost"] == 0
+
+    run(exercise())
+
+
 class PausedOllama(httpx.AsyncByteStream):
     def __init__(self, started):
         self.started = started

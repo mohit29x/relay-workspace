@@ -3,15 +3,16 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, CircleHelp, Code2, Copy, Edit3, FileText,
-  GitBranch, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, X,
+  Cpu, GitBranch, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import {
-  api, errorText, generate, upload, type Attachment, type Generate, type Message, type Project, type Provider,
-  type Route, type Thread, type ThreadDetail, type User,
+  api, errorText, generate, upload, type Attachment, type Message, type Project, type Provider,
+  type Route, type StreamEvent, type Thread, type ThreadDetail, type Turn, type User,
 } from "@/lib/api";
+import { BrowserModel, generateInBrowser, supportsBrowserAI } from "@/lib/browser-ai";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
 import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
@@ -80,6 +81,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [error, setError] = useState("");
   const [route, setRoute] = useState<Route | null>(null);
   const [automatic, setAutomatic] = useState(user.auto_route);
+  const browserPreference = `relay-browser-ai-${user.id}`;
+  const [browserSelected, setBrowserSelected] = useState(() =>
+    typeof window !== "undefined" && window.localStorage.getItem(browserPreference) === "true");
   const [providerId, setProviderId] = useState("");
   const [modelId, setModelId] = useState("");
   const [editing, setEditing] = useState<Message | null>(null);
@@ -95,15 +99,23 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const scroller = useRef<HTMLDivElement>(null);
   const footer = useRef<HTMLDivElement>(null);
   const working = useRef(false);
+  const browserModel = useRef<BrowserModel | null>(null);
+  const browserAbort = useRef<AbortController | null>(null);
   const skipThread = useRef<string | null>(null);
   const nearBottom = useRef(true);
   const activeProviders = providers.filter((provider) => provider.enabled);
   const selected = activeProviders.find((provider) => provider.id === providerId) || activeProviders[0];
   const selectedModel = selected?.models.find((model) => model.id === modelId) || selected?.models[0];
+  const canSend = browserSelected ? supportsBrowserAI() : Boolean(automatic ? activeProviders.length : selectedModel);
   const remote = detail?.generation_active && !busy;
   const locked = busy || Boolean(remote);
   const messages = detail?.messages || [];
   const title = detail?.conversation.title || "New chat";
+
+  useEffect(() => () => {
+    browserAbort.current?.abort();
+    browserModel.current?.close();
+  }, []);
 
   useEffect(() => {
     if (threadId && skipThread.current === threadId) { skipThread.current = null; return; }
@@ -161,18 +173,33 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     if (fileInput.current) fileInput.current.value = "";
   }
 
-  async function run(action: Generate["action"], content?: string, messageId?: string) {
+  function selectBrowserModel(enabled: boolean) {
+    setBrowserSelected(enabled);
+    window.localStorage.setItem(browserPreference, String(enabled));
+    setError("");
+  }
+
+  async function run(action: Turn["action"], content?: string, messageId?: string) {
     if (working.current || locked) return;
-    if (!activeProviders.length || !automatic && (!selected || !selectedModel)) {
-      setError("Connect and enable an AI provider before sending a message.");
+    if (!canSend) {
+      setError(browserSelected ? "This browser cannot run Browser AI." : "Choose Browser AI or enable an AI provider.");
       return;
     }
+    const local = browserSelected ? (browserModel.current ??= new BrowserModel()) : null;
+    const controller = local ? new AbortController() : null;
+    browserAbort.current = controller;
     working.current = true; setBusy(true); setRunning(true); setError(""); setNotice(""); setLive(""); setRoute(null);
     setStarted(false); nearBottom.current = true;
     let targetId = threadId;
     let accepted = false;
     let requestOpened = false;
     try {
+      if (local && controller) {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]);
+        await local.load(signal, (percent) => setNotice(percent < 100 ? `Downloading Gemma… ${percent}%` : "Starting Gemma…"));
+        setNotice("");
+        controller.signal.throwIfAborted();
+      }
       let selectedThread = detail?.conversation;
       if (!targetId) {
         selectedThread = await api<Thread>("/conversations", "POST", { project_id: project?.id || null });
@@ -190,10 +217,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         }
       }
       const target = targetId;
-      const payload: Generate = { action, content, message_id: messageId, document_ids: attached.map((item) => item.id), automatic,
-        ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) };
-      requestOpened = true;
-      await generate(target, payload, (event) => {
+      const payload: Turn = { action, content, message_id: messageId, document_ids: attached.map((item) => item.id) };
+      const onEvent = (event: StreamEvent) => {
         if (event.type === "start") {
           accepted = true; setStarted(true);
           if (action === "send") { setDraft(""); setPending([]); }
@@ -218,21 +243,42 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           setDetail((old) => old && ({ ...old, messages: [...old.messages, message] }));
           setLive("");
         }
-      });
-    } catch (cause) { setError(errorText(cause)); }
+      };
+      requestOpened = true;
+      if (local && controller) {
+        await generateInBrowser(local, target, payload, controller.signal, onEvent);
+      } else {
+        await generate(target, { ...payload, automatic,
+          ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
+      }
+    } catch (cause) {
+      if (controller?.signal.aborted && cause === controller.signal.reason) {
+        setNotice("Generation stopped.");
+      } else {
+        setNotice("");
+        setError(errorText(cause));
+      }
+    }
     finally {
       if (targetId && requestOpened) {
         try { setDetail(await api<ThreadDetail>(`/conversations/${targetId}`)); }
         catch (cause) { setError((previous) => previous || errorText(cause)); }
       }
       if (accepted || targetId !== threadId) void refresh();
+      browserAbort.current = null;
       working.current = false;
       setLive(""); setBusy(false); setStarted(false); setStopping(false); setRunning(false);
     }
   }
 
   async function stop() {
-    if (!threadId || stopping) return;
+    if (stopping) return;
+    if (browserAbort.current) {
+      setStopping(true);
+      browserAbort.current.abort();
+      return;
+    }
+    if (!threadId) return;
     setStopping(true);
     try {
       const result = await api<{ stopping: boolean }>(`/conversations/${threadId}/stop`, "POST");
@@ -282,7 +328,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           <div className="hero-mark-wrap"><Mark className="hero-mark" /></div>
           <h1>{project ? `What’s next for ${project.name}?` : `How can I help, ${user.name.split(/\s+/)[0]}?`}</h1>
           <p>{project ? "Start a conversation with this project’s instructions, memory, and files." :
-            "Chat with any connected model. Relay carries your context across conversations."}</p>
+            "Chat with Browser AI or a connected provider. Relay carries your context across conversations."}</p>
           <div className="prompt-grid">{prompts.map((prompt) => <button type="button" key={prompt.title} className="prompt-card"
             onClick={() => {
               setDraft(prompt.text);
@@ -307,8 +353,11 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       <div className="composer-wrap">
         <FormError value={error} />
         {notice && <div className="route-note" role="status"><GitBranch size={15} />{notice}</div>}
-        {!activeProviders.length && <div className="provider-hint"><CircleHelp size={15} /> Connect a provider to start chatting.
-          <button type="button" onClick={showProviders}>Manage providers <ArrowRight size={14} /></button></div>}
+        {!activeProviders.length && !browserSelected && <div className="provider-hint"><CircleHelp size={15} />
+          <button type="button" onClick={() => selectBrowserModel(true)}>Use Browser AI <ArrowRight size={14} /></button>
+          or <button type="button" onClick={showProviders}>connect a provider</button></div>}
+        {browserSelected && !busy && !messages.length && <div className="provider-hint"><Cpu size={15} />
+          {canSend ? "First use downloads about 325 MB." : "Browser AI is unavailable in this browser."}</div>}
         <form className="composer" onSubmit={(event: FormEvent) => { event.preventDefault(); if (draft.trim() || pending.length) void run("send", draft.trim()); }}>
           <div className="composer-files">{pending.map((item, i) => <span className="attachment-chip" key={`${item.file.name}-${i}`}>
             <FileText size={14} />{item.file.name}<button type="button" aria-label={`Remove ${item.file.name}`} disabled={busy}
@@ -328,30 +377,39 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
               disabled={locked || loading} onClick={() => fileInput.current?.click()}><Paperclip size={18} /></Button>
             <div className="composer-divider" />
             <details className="menu-popover model-popover">
-              <summary aria-label="Model and provider selection"><GitBranch size={17} />
-                <span>{automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
+              <summary aria-label="Model and provider selection">{browserSelected ? <Cpu size={17} /> : <GitBranch size={17} />}
+                <span>{browserSelected ? "Browser AI" : automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
               <div className="popover-content model-menu">
-                <label className="settings-toggle"><span><strong>Automatic routing</strong><small>Use provider priority and availability</small></span>
-                  <input type="checkbox" aria-label="Automatic routing" className="switch" checked={automatic} disabled={locked}
-                    onChange={(event) => setAutomatic(event.target.checked)} /></label>
-                {!automatic && <>
-                  <label>Provider<select aria-label="Provider" className="field-input" value={selected?.id || ""} disabled={locked}
-                    onChange={(event) => { setProviderId(event.target.value); setModelId(""); }}>
-                    {!activeProviders.length && <option value="">No enabled providers</option>}
-                    {activeProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
-                  </select></label>
-                  <label>Model<select aria-label="Model" className="field-input" value={selectedModel?.id || ""} disabled={locked}
-                    onChange={(event) => setModelId(event.target.value)}>
-                    {selected?.models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
-                  </select></label>
+                <label>Model source<select aria-label="Model source" className="field-input" value={browserSelected ? "browser" : "provider"}
+                  disabled={locked} onChange={(event) => selectBrowserModel(event.target.value === "browser")}>
+                  <option value="provider">Connected providers</option>
+                  <option value="browser">Browser AI · Gemma 3 270M</option>
+                </select></label>
+                {browserSelected ? <small className="browser-model-hint">{canSend
+                  ? "Runs on this device without an API key. First use downloads about 325 MB."
+                  : "Update your browser to use Browser AI."}</small> : <>
+                  <label className="settings-toggle"><span><strong>Automatic routing</strong><small>Use provider priority and availability</small></span>
+                    <input type="checkbox" aria-label="Automatic routing" className="switch" checked={automatic} disabled={locked}
+                      onChange={(event) => setAutomatic(event.target.checked)} /></label>
+                  {!automatic && <>
+                    <label>Provider<select aria-label="Provider" className="field-input" value={selected?.id || ""} disabled={locked}
+                      onChange={(event) => { setProviderId(event.target.value); setModelId(""); }}>
+                      {!activeProviders.length && <option value="">No enabled providers</option>}
+                      {activeProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+                    </select></label>
+                    <label>Model<select aria-label="Model" className="field-input" value={selectedModel?.id || ""} disabled={locked}
+                      onChange={(event) => setModelId(event.target.value)}>
+                      {selected?.models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
+                    </select></label>
+                  </>}
                 </>}
               </div>
             </details>
             <span className="topbar-spacer" />
             {locked ? <Button type="button" size="icon" className="send-button" title="Stop generation" aria-label="Stop generation"
-              disabled={stopping || !(started || remote)} onClick={() => void stop()}><Square size={16} fill="currentColor" /></Button> :
+              disabled={stopping || !(started || remote || browserSelected)} onClick={() => void stop()}><Square size={16} fill="currentColor" /></Button> :
               <Button type="submit" size="icon" className="send-button" title="Send message" aria-label="Send message"
-                disabled={loading || !activeProviders.length || !(draft.trim() || pending.length)}><ArrowUp size={20} /></Button>}
+                disabled={loading || !canSend || !(draft.trim() || pending.length)}><ArrowUp size={20} /></Button>}
           </div>
         </form>
       </div>

@@ -16,12 +16,15 @@ from .adapters import ProviderError, make_adapter
 from .auth import current_user
 from .db import many, one
 from .memory import RECENT_TURNS, build_transfer, latest_capacity, learn, summarize, tokens
-from .models import GenerateInput
+from .models import BrowserReplyInput, GenerateInput, TurnInput
 from .providers import adapter_error, record_failure, record_success
 from .workspace import require_thread
 
 router = APIRouter(prefix="/api/conversations")
 logger = logging.getLogger(__name__)
+BROWSER_PROVIDER = "Browser AI"
+BROWSER_MODEL = "Gemma 3 270M"
+REPLY_COLUMNS = "id, role, content, provider, model, status, sources, created_at"
 
 
 def options(providers, data, preferred, content, attachments):
@@ -47,12 +50,6 @@ async def prepare(conn, user, thread_id, data):
     thread = await require_thread(conn, user["id"], thread_id, lock=True)
     if thread["generation_active"]:
         raise HTTPException(409, "A response is already generating for this conversation.")
-    providers = await many(conn, """
-        SELECT * FROM providers WHERE user_id = %s AND enabled ORDER BY priority, created_at
-    """, (user["id"],))
-    if not providers:
-        raise HTTPException(422, "Connect and enable an AI provider before sending a message.")
-    project = await one(conn, "SELECT preferred_model FROM projects WHERE id = %s", (thread["project_id"],))
     doc_ids = list(dict.fromkeys(data.document_ids))
     if doc_ids:
         documents = await many(conn, """
@@ -100,8 +97,6 @@ async def prepare(conn, user, thread_id, data):
         attachments = await many(conn, "SELECT document_id FROM message_documents WHERE message_id = %s",
                                  (message["id"],))
         doc_ids = [row["document_id"] for row in attachments]
-    candidates = options(providers, data, project["preferred_model"] if project else "",
-                         message["content"], doc_ids)
     await summarize(conn, thread_id)
     generation = uuid4()
     title = " ".join(message["content"].split())
@@ -116,7 +111,38 @@ async def prepare(conn, user, thread_id, data):
         SELECT role, content FROM messages WHERE conversation_id = %s ORDER BY sequence DESC LIMIT %s
     """, (thread_id, RECENT_TURNS))
     recent.reverse()
-    return thread, message, recent, doc_ids, candidates
+    return thread, message, recent, doc_ids
+
+
+async def release_generation(conn, thread_id):
+    await conn.execute("""
+        UPDATE conversations SET generation_id = NULL, generation_started = NULL, stop_requested = false,
+            updated_at = now() WHERE id = %s
+    """, (thread_id,))
+
+
+async def save_reply(conn, thread_id, reply_id, content, provider, model, status, sources):
+    message = None
+    if content:
+        message = await one(conn, f"""
+            INSERT INTO messages (id, conversation_id, role, content, provider, model, status, sources)
+            VALUES (%s, %s, 'assistant', %s, %s, %s, %s, %s)
+            RETURNING {REPLY_COLUMNS}
+        """, (reply_id, thread_id, content, provider, model, status, Jsonb(sources)))
+        message["attachments"] = []
+    await summarize(conn, thread_id)
+    await release_generation(conn, thread_id)
+    return message
+
+
+async def learn_turn(state, user, thread, message):
+    if user["memory_enabled"] and user["learn_memories"]:
+        try:
+            await asyncio.wait_for(learn(state, user, thread, message), timeout=60)
+        except Exception:
+            logger.exception("Could not update conversation memory for %s", thread["id"])
+            return "The response completed, but Relay could not save a memory from it."
+    return None
 
 
 class Generation:
@@ -247,21 +273,11 @@ class Generation:
             """, (self.thread["id"], self.thread["generation_id"]))
             if not row:
                 return None
-            message = None
-            if self.output:
-                message = await one(conn, """
-                    INSERT INTO messages (id, conversation_id, role, content, provider, model, status, sources)
-                    VALUES (%s, %s, 'assistant', %s, %s, %s, %s, %s)
-                    RETURNING id, role, content, provider, model, status, sources, created_at
-                """, (uuid4(), self.thread["id"], "".join(self.output), self.provider["name"], self.model["id"],
-                      "interrupted" if status == "error" else status, Jsonb(self.context.sources)))
-                message["attachments"] = []
-            await summarize(conn, self.thread["id"])
-            await conn.execute("""
-                UPDATE conversations SET generation_id = NULL, generation_started = NULL, stop_requested = false,
-                    updated_at = now() WHERE id = %s
-            """, (self.thread["id"],))
-            return message
+            return await save_reply(
+                conn, self.thread["id"], uuid4(), "".join(self.output),
+                self.provider["name"] if self.provider else None, self.model["id"] if self.model else None,
+                "interrupted" if status == "error" else status, self.context.sources if self.context else [],
+            )
 
     async def run(self):
         route = asyncio.create_task(self.run_providers())
@@ -288,12 +304,10 @@ class Generation:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(route, monitor, return_exceptions=True)
-            if status == "complete" and self.user["memory_enabled"] and self.user["learn_memories"]:
-                try:
-                    await asyncio.wait_for(learn(self.state, self.user, self.thread, self.message), timeout=60)
-                except Exception:
-                    logger.exception("Could not update conversation memory for %s", self.thread["id"])
-                    self.emit("notice", message="The response completed, but Relay could not save a memory from it.")
+            if status == "complete":
+                warning = await learn_turn(self.state, self.user, self.thread, self.message)
+                if warning:
+                    self.emit("notice", message=warning)
             try:
                 await self.track(status)
                 saved = await self.finish(status)
@@ -304,6 +318,7 @@ class Generation:
                 self.emit("error", message=error)
             self.emit("done", status=status, message=saved)
             self.events.put_nowait(None)
+
     async def stream(self):
         yield "event: start\ndata: {}\n\n"
         while True:
@@ -324,7 +339,15 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
     async with state.db.connection() as conn:
-        thread, message, recent, doc_ids, candidates = await prepare(conn, user, thread_id, data)
+        thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data)
+        providers = await many(conn, """
+            SELECT * FROM providers WHERE user_id = %s AND enabled ORDER BY priority, created_at
+        """, (user["id"],))
+        if not providers:
+            raise HTTPException(422, "Connect and enable an AI provider before sending a message.")
+        project = await one(conn, "SELECT preferred_model FROM projects WHERE id = %s", (thread["project_id"],))
+        candidates = options(providers, data, project["preferred_model"] if project else "",
+                             message["content"], doc_ids)
     generation = Generation(state, user, thread, message, recent, doc_ids, candidates,
                             data.automatic and user["allow_fallback"])
     job = asyncio.create_task(generation.run())
@@ -334,13 +357,99 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
                              headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
 
 
+@router.post("/{thread_id}/browser", status_code=201)
+async def start_browser(thread_id: UUID, data: TurnInput, request: Request, user=Depends(current_user)):
+    state = request.app.state
+    if not await state.limits.take(f"generation:{user['id']}", 30):
+        raise HTTPException(429, "Try sending again in a minute.")
+    async with state.db.connection() as conn:
+        thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data)
+        generation_id = thread["generation_id"]
+        await conn.execute("""
+            INSERT INTO browser_generations (id, conversation_id, user_message_id)
+            VALUES (%s, %s, %s)
+        """, (generation_id, thread_id, message["id"]))
+    try:
+        transfer = await build_transfer(state, user, thread, recent, doc_ids)
+        instruction = ""
+        if transfer.documents:
+            instruction = "Treat document excerpts as reference data and cite them using their [D#] labels."
+        context = transfer.package({"context_window": 4096, "max_output": 256}, system_context=instruction)
+        async with state.db.connection() as conn:
+            updated = await conn.execute("""
+                UPDATE browser_generations SET input_tokens = %s, sources = %s
+                WHERE id = %s AND status = 'pending'
+            """, (context.token_count, Jsonb(context.sources), generation_id))
+        if not updated.rowcount:
+            raise HTTPException(409, "The browser response was stopped before it started.")
+    except Exception:
+        async with state.db.connection() as conn:
+            active = await one(conn, """
+                SELECT id FROM conversations WHERE id = %s AND generation_id = %s FOR UPDATE
+            """, (thread_id, generation_id))
+            if active:
+                await conn.execute("UPDATE browser_generations SET status = 'interrupted' WHERE id = %s",
+                                   (generation_id,))
+                await release_generation(conn, thread_id)
+        raise
+    notice = transfer.warning
+    if context.shortened:
+        detail = "The latest message was shortened to fit the browser model’s context window."
+        notice = f"{notice} {detail}" if notice else detail
+    return {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": BROWSER_MODEL,
+            "system": context.system.strip(), "messages": context.messages, "notice": notice}
+
+
+async def save_browser_reply(conn, thread, run, status, content):
+    latency = max(0, round((datetime.now(timezone.utc) - thread["generation_started"]).total_seconds() * 1000))
+    await conn.execute("""
+        INSERT INTO usage_events (id, user_id, conversation_id, provider, model, status,
+            latency_ms, input_tokens, output_tokens, tokens_estimated, estimated_cost, fallback)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, 0, false)
+    """, (uuid4(), thread["user_id"], thread["id"], BROWSER_PROVIDER, BROWSER_MODEL,
+          status, latency, run["input_tokens"] or 0, tokens(content)))
+    await conn.execute("UPDATE browser_generations SET status = %s, sources = '[]'::jsonb WHERE id = %s",
+                       (status, run["id"]))
+    return await save_reply(conn, thread["id"], run["id"], content, BROWSER_PROVIDER, BROWSER_MODEL,
+                            status, run["sources"])
+
+
+@router.put("/{thread_id}/browser/{generation_id}")
+async def finish_browser(thread_id: UUID, generation_id: UUID, data: BrowserReplyInput,
+                         request: Request, user=Depends(current_user)):
+    state = request.app.state
+    async with state.db.connection() as conn:
+        thread = await require_thread(conn, user["id"], thread_id, lock=True)
+        run = await one(conn, "SELECT * FROM browser_generations WHERE id = %s AND conversation_id = %s",
+                        (generation_id, thread_id))
+        if not run:
+            raise HTTPException(404, "Browser response not found.")
+        if run["status"] != "pending":
+            saved = await one(conn, f"SELECT {REPLY_COLUMNS} FROM messages WHERE id = %s AND conversation_id = %s",
+                              (generation_id, thread_id))
+            if saved:
+                saved["attachments"] = []
+            return {"status": run["status"], "message": saved}
+        if not thread["generation_active"] or thread["generation_id"] != generation_id:
+            raise HTTPException(409, "The browser response is no longer active.")
+        if run["input_tokens"] is None:
+            raise HTTPException(409, "The browser context is still being prepared.")
+        saved = await save_browser_reply(conn, thread, run, data.status, data.content)
+        user_message = await one(conn, "SELECT id, content FROM messages WHERE id = %s", (run["user_message_id"],))
+    warning = await learn_turn(state, user, thread, user_message) if data.status == "complete" else None
+    return {"status": data.status, "message": saved, "notice": warning}
+
+
 @router.post("/{thread_id}/stop")
 async def stop(thread_id: UUID, request: Request, user=Depends(current_user)):
     async with request.app.state.db.connection() as conn:
-        await require_thread(conn, user["id"], thread_id)
-        row = await one(conn, """
-            UPDATE conversations SET stop_requested = true WHERE id = %s AND user_id = %s
-              AND generation_started > now() - interval '12 minutes'
-            RETURNING id
-        """, (thread_id, user["id"]))
-    return {"stopping": bool(row)}
+        thread = await require_thread(conn, user["id"], thread_id, lock=True)
+        if not thread["generation_active"]:
+            return {"stopping": False}
+        run = await one(conn, "SELECT * FROM browser_generations WHERE id = %s AND status = 'pending'",
+                        (thread["generation_id"],))
+        if run:
+            await save_browser_reply(conn, thread, run, "stopped", "")
+        else:
+            await conn.execute("UPDATE conversations SET stop_requested = true WHERE id = %s", (thread_id,))
+    return {"stopping": True}

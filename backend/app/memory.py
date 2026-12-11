@@ -129,19 +129,23 @@ async def learn(state, user, thread, message):
     title, content, category = candidate
     embedding, = await state.embedder.encode([content])
     async with state.db.connection() as conn:
+        # Resending locks the conversation before replacing its message and memory.
+        await conn.execute("SELECT id FROM conversations WHERE id = %s FOR UPDATE", (thread["id"],))
         await conn.execute("""
             INSERT INTO memories (id, user_id, project_id, source_message_id, title, content, category, embedding)
             SELECT %s, u.id, c.project_id, m.id, %s, %s, %s, %s::vector
             FROM users u
             JOIN conversations c ON c.user_id = u.id
             JOIN messages m ON m.conversation_id = c.id
-            WHERE u.id = %s AND c.id = %s AND m.id = %s AND u.memory_enabled AND u.learn_memories
+            WHERE u.id = %s AND c.id = %s AND m.id = %s AND m.content = %s
+            AND u.memory_enabled AND u.learn_memories
             AND NOT EXISTS (
                 SELECT 1 FROM memories prior WHERE prior.user_id = u.id
                 AND prior.project_id IS NOT DISTINCT FROM c.project_id AND lower(prior.content) = lower(%s)
             )
             ON CONFLICT (source_message_id) DO NOTHING
-        """, (uuid4(), title, content, category, embedding, user["id"], thread["id"], message["id"], content))
+        """, (uuid4(), title, content, category, embedding, user["id"], thread["id"], message["id"],
+              message["content"], content))
 
 
 def memory_query(query, recent):
@@ -209,11 +213,11 @@ class Transfer:
     documents: list[dict]
     warning: str | None = None
 
-    def package(self, model):
+    def package(self, model, system_context=SYSTEM_CONTEXT):
         window = model["context_window"]
         remaining = available_input(model)
         latest = self.recent[-1]
-        system = [SYSTEM_CONTEXT]
+        system = [system_context]
         latest_text = fit(latest["content"], latest_capacity(model, self.documents))
         shortened = latest_text != latest["content"]
         if shortened:

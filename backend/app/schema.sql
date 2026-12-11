@@ -69,6 +69,17 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(conversation_id, sequence);
 
+CREATE TABLE IF NOT EXISTS browser_generations (
+    id uuid PRIMARY KEY,
+    conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    user_message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    input_tokens integer,
+    sources jsonb NOT NULL DEFAULT '[]'::jsonb,
+    status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'complete', 'stopped', 'interrupted'))
+);
+CREATE INDEX IF NOT EXISTS browser_generations_conversation ON browser_generations(conversation_id);
+CREATE INDEX IF NOT EXISTS browser_generations_user_message ON browser_generations(user_message_id);
+
 CREATE TABLE IF NOT EXISTS providers (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,

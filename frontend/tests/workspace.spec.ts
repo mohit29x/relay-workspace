@@ -87,3 +87,26 @@ test("streams an Ollama response and keeps the conversation after reload", async
   await expect(page.getByRole("heading", { name: "Usage by model" })).toBeVisible();
   await expect(page.getByRole("cell", { name: new RegExp(model!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) }).first()).toBeVisible();
 });
+
+test("runs Gemma in the browser without a configured provider", async ({ page }) => {
+  test.skip(process.env.TEST_BROWSER_AI !== "1", "Set TEST_BROWSER_AI=1 to download and run the browser model.");
+  test.setTimeout(420_000);
+  await register(page, "Jordan");
+  await page.getByRole("button", { name: "Use Browser AI" }).click();
+  await page.getByRole("textbox", { name: "Message Relay" }).fill("Reply with just the word hello.");
+  await page.getByRole("button", { name: "Send message" }).click();
+
+  const reply = page.getByRole("article", { name: "Assistant response" });
+  const regeneration = page.getByRole("button", { name: "Regenerate response" });
+  const error = page.locator(".form-error");
+  await expect(regeneration.or(error).first()).toBeVisible({ timeout: 395_000 });
+  await expect(error).toHaveCount(0);
+  await expect(reply.getByText("Gemma 3 270M", { exact: true })).toBeVisible();
+  await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+
+  await page.reload();
+  await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+  await expect(page.getByLabel("Model and provider selection")).toContainText("Browser AI");
+  await page.getByRole("button", { name: "Usage dashboard" }).click();
+  await expect(page.getByRole("cell", { name: /Gemma 3 270M/ }).first()).toBeVisible();
+});

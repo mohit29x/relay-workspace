@@ -111,14 +111,11 @@ class MemoryInput(Input):
     project_id: UUID | None = None
 
 
-class GenerateInput(Input):
+class TurnInput(Input):
     action: Literal["send", "regenerate", "edit"] = "send"
     content: str = Field(default="", max_length=24000)
     message_id: UUID | None = None
     document_ids: list[UUID] = Field(default_factory=list, max_length=8)
-    automatic: bool = True
-    provider_id: UUID | None = None
-    model: ModelID | None = None
 
     @model_validator(mode="after")
     def validate_action(self):
@@ -128,8 +125,29 @@ class GenerateInput(Input):
             raise ValueError("An edited message needs an ID and text.")
         if self.action == "regenerate" and not self.message_id:
             raise ValueError("A response ID is required to regenerate.")
+        return self
+
+
+class GenerateInput(TurnInput):
+    automatic: bool = True
+    provider_id: UUID | None = None
+    model: ModelID | None = None
+
+    @model_validator(mode="after")
+    def validate_selection(self):
         if not self.automatic and not (self.provider_id and self.model):
             raise ValueError("Choose a provider and model or enable automatic routing.")
         if self.automatic and (self.provider_id or self.model):
             raise ValueError("Turn off automatic routing to select a specific provider and model.")
+        return self
+
+
+class BrowserReplyInput(Input):
+    content: str = Field(default="", max_length=40000)
+    status: Literal["complete", "stopped", "interrupted"]
+
+    @model_validator(mode="after")
+    def validate_reply(self):
+        if self.status == "complete" and not self.content:
+            raise ValueError("A completed response needs text.")
         return self
