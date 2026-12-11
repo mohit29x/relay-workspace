@@ -1,0 +1,135 @@
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+ModelID = Annotated[str, StringConstraints(
+    strip_whitespace=True, min_length=1, max_length=150, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$"
+)]
+ProviderKind = Literal["openai", "anthropic", "gemini", "ollama"]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    @field_validator("*")
+    @classmethod
+    def text_without_nulls(cls, value):
+        if isinstance(value, str) and "\0" in value:
+            raise ValueError("Text cannot contain a null character.")
+        return value
+
+
+class Login(Input):
+    email: Annotated[str, StringConstraints(min_length=3, max_length=254)]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=256)]
+
+    @field_validator("email")
+    @classmethod
+    def email_shape(cls, value):
+        local, separator, domain = value.lower().partition("@")
+        if not (separator and local and "." in domain and not any(c.isspace() for c in value)
+                and "@" not in domain and not domain.startswith(".") and not domain.endswith(".")):
+            raise ValueError("Enter a valid email address.")
+        return value.lower()
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class Register(Login):
+    name: Name
+    password: Annotated[str, StringConstraints(min_length=12, max_length=256)]
+
+
+class Preferences(Input):
+    name: Name
+    memory_enabled: bool
+    learn_memories: bool
+    auto_route: bool
+    allow_fallback: bool
+
+
+class ProjectInput(Input):
+    name: Name
+    description: str = Field(default="", max_length=2000)
+    instructions: str = Field(default="", max_length=6000)
+    preferred_model: str = Field(default="", max_length=150)
+
+
+class ConversationInput(Input):
+    title: Name = "New conversation"
+    project_id: UUID | None = None
+
+
+class Rename(Input):
+    title: Name
+
+
+class ModelConfig(Input):
+    id: ModelID
+    context_window: int = Field(default=16384, ge=4096, le=2_000_000)
+    max_output: int = Field(default=2048, ge=64, le=32_768)
+    input_price: float | None = Field(default=None, ge=0, le=10_000)
+    output_price: float | None = Field(default=None, ge=0, le=10_000)
+
+    @model_validator(mode="after")
+    def validate_budget(self):
+        if self.max_output > self.context_window // 2:
+            raise ValueError("Maximum output must fit within half the context window.")
+        return self
+
+
+class ProviderInput(Input):
+    kind: ProviderKind
+    name: Name
+    api_key: str | None = Field(default=None, min_length=1, max_length=8192)
+    enabled: bool = True
+    priority: int = Field(default=10, ge=1, le=1000)
+    requests_per_minute: int = Field(default=0, ge=0, le=100_000)
+    models: list[ModelConfig] = Field(max_length=30, min_length=1)
+
+    @field_validator("api_key")
+    @classmethod
+    def key_ascii(cls, value):
+        if value and (not value.isascii() or not value.isprintable() or " " in value):
+            raise ValueError("API keys must contain printable ASCII without spaces.")
+        return value
+
+    @field_validator("models")
+    @classmethod
+    def unique_models(cls, value):
+        if len({item.id for item in value}) != len(value):
+            raise ValueError("Model IDs must be unique.")
+        return value
+
+
+class MemoryInput(Input):
+    title: Name
+    content: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+    category: Literal["preference", "fact", "instruction", "decision"] = "fact"
+    project_id: UUID | None = None
+
+
+class GenerateInput(Input):
+    action: Literal["send", "regenerate", "edit"] = "send"
+    content: str = Field(default="", max_length=24000)
+    message_id: UUID | None = None
+    document_ids: list[UUID] = Field(default_factory=list, max_length=8)
+    automatic: bool = True
+    provider_id: UUID | None = None
+    model: ModelID | None = None
+
+    @model_validator(mode="after")
+    def validate_action(self):
+        if self.action == "send" and not (self.content or self.document_ids):
+            raise ValueError("Enter a message or attach a document.")
+        if self.action == "edit" and not (self.message_id and self.content):
+            raise ValueError("An edited message needs an ID and text.")
+        if self.action == "regenerate" and not self.message_id:
+            raise ValueError("A response ID is required to regenerate.")
+        if not self.automatic and not (self.provider_id and self.model):
+            raise ValueError("Choose a provider and model or enable automatic routing.")
+        if self.automatic and (self.provider_id or self.model):
+            raise ValueError("Turn off automatic routing to select a specific provider and model.")
+        return self

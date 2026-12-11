@@ -1,0 +1,143 @@
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS users (
+    id uuid PRIMARY KEY,
+    email text UNIQUE NOT NULL,
+    name text NOT NULL,
+    password_hash text NOT NULL,
+    memory_enabled boolean NOT NULL DEFAULT true,
+    learn_memories boolean NOT NULL DEFAULT true,
+    auto_route boolean NOT NULL DEFAULT true,
+    allow_fallback boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash text PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS projects (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    description text NOT NULL DEFAULT '',
+    instructions text NOT NULL DEFAULT '',
+    preferred_model text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    project_id uuid,
+    title text NOT NULL DEFAULT 'New conversation',
+    summary text NOT NULL DEFAULT '',
+    summarized_through bigint NOT NULL DEFAULT 0,
+    generation_id uuid,
+    generation_started timestamptz,
+    stop_requested boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, id),
+    FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS conversations_recent ON conversations(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id uuid PRIMARY KEY,
+    sequence bigint GENERATED ALWAYS AS IDENTITY,
+    conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (role IN ('user', 'assistant')),
+    content text NOT NULL,
+    provider text,
+    model text,
+    sources jsonb NOT NULL DEFAULT '[]'::jsonb,
+    status text NOT NULL DEFAULT 'complete' CHECK (status IN ('complete', 'stopped', 'interrupted')),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(conversation_id, sequence);
+
+CREATE TABLE IF NOT EXISTS providers (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK (kind IN ('openai', 'anthropic', 'gemini', 'ollama')),
+    name text NOT NULL,
+    secret text,
+    enabled boolean NOT NULL DEFAULT true,
+    priority integer NOT NULL,
+    requests_per_minute integer NOT NULL DEFAULT 0,
+    models jsonb NOT NULL,
+    availability text NOT NULL DEFAULT 'unchecked',
+    failures integer NOT NULL DEFAULT 0,
+    unavailable_until timestamptz,
+    last_checked_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS providers_user ON providers(user_id, priority);
+
+CREATE TABLE IF NOT EXISTS memories (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    project_id uuid,
+    source_message_id uuid REFERENCES messages(id) ON DELETE CASCADE,
+    title text NOT NULL,
+    content text NOT NULL,
+    category text NOT NULL CHECK (category IN ('preference', 'fact', 'instruction', 'decision')),
+    embedding vector(384) NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id) ON DELETE CASCADE,
+    UNIQUE (source_message_id)
+);
+CREATE INDEX IF NOT EXISTS memories_scope ON memories(user_id, project_id);
+
+CREATE TABLE IF NOT EXISTS documents (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    project_id uuid,
+    conversation_id uuid,
+    filename text NOT NULL,
+    size_bytes integer NOT NULL,
+    chunk_count integer NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id, conversation_id) REFERENCES conversations(user_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS documents_scope ON documents(user_id, project_id, conversation_id);
+
+CREATE TABLE IF NOT EXISTS document_chunks (
+    document_id uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    position integer NOT NULL,
+    body text NOT NULL,
+    embedding vector(384) NOT NULL,
+    PRIMARY KEY (document_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS message_documents (
+    message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    document_id uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_id, document_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage_events (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id uuid REFERENCES conversations(id) ON DELETE SET NULL,
+    provider_id uuid REFERENCES providers(id) ON DELETE SET NULL,
+    provider text NOT NULL,
+    model text NOT NULL,
+    status text NOT NULL CHECK (status IN ('complete', 'stopped', 'error', 'interrupted')),
+    latency_ms integer NOT NULL,
+    input_tokens integer NOT NULL,
+    output_tokens integer NOT NULL,
+    tokens_estimated boolean NOT NULL,
+    estimated_cost double precision,
+    fallback boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS usage_user ON usage_events(user_id, created_at DESC);

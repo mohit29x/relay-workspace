@@ -1,0 +1,374 @@
+"use client";
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, CircleHelp, Code2, Copy, Edit3, FileText,
+  GitBranch, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, X,
+} from "lucide-react";
+import Markdown from "react-markdown";
+import rehypeHighlight from "rehype-highlight";
+import remarkGfm from "remark-gfm";
+import {
+  api, errorText, generate, upload, type Attachment, type Generate, type Message, type Project, type Provider,
+  type Route, type Thread, type ThreadDetail, type User,
+} from "@/lib/api";
+import { Button } from "./ui/button";
+import { Textarea } from "./ui/input";
+import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
+import { acceptedFiles, DocumentPreview } from "./panels";
+import { RenameForm } from "./forms";
+
+type Props = {
+  user: User; threadId: string | null; project?: Project; providers: Provider[]; revision: number;
+  setThread: (thread: Thread) => void; deleted: () => void; refresh: () => Promise<void>;
+  setRunning: (value: boolean) => void; openMenu: () => void; showProviders: () => void; showMemory: () => void;
+};
+type Pending = { file: File; uploaded?: Attachment };
+const prompts = [
+  { icon: <BookOpen size={17} />, title: "Make a plan", text: "Help me break a goal into a practical plan. Ask me what I’m working toward first." },
+  { icon: <Code2 size={17} />, title: "Write or review code", text: "Help me review a piece of code for correctness and readability. Ask me to share it." },
+  { icon: <FileText size={17} />, title: "Summarize a document", text: "Summarize the attached document. Give me the key points, decisions, and any open questions.", attach: true },
+  { icon: <Brain size={17} />, title: "Save a preference", text: "Remember that I prefer ", focusEnd: true },
+];
+
+function MessageBody({ message, live, onCopy, onEdit, onRegenerate, showDocument, busy, last }: {
+  message: Message; live?: boolean; onCopy: (value: string) => Promise<boolean>; onEdit?: () => void;
+  onRegenerate?: () => void; showDocument: (document: Attachment) => void; busy: boolean; last: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const assistant = message.role === "assistant";
+  return <article className={`chat-message message-${message.role}`} aria-label={assistant ? "Assistant response" : "Your message"}>
+    {assistant && <div className="message-brand"><Mark /><div><strong>Relay</strong>{message.model && <small>{message.model}</small>}</div></div>}
+    {!!message.attachments.length && <div className="message-attachments">{message.attachments.map((doc) =>
+      <button key={doc.id} className="attachment-chip" onClick={() => showDocument(doc)}><FileText size={14} />{doc.filename}</button>)}</div>}
+    {assistant ? <div className="markdown-content">
+      <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} components={{
+        img: ({ alt }) => <span>{alt || "Image"}</span>,
+        a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+      }}>{message.content}</Markdown>
+      {live && <span className="stream-caret" aria-label="Streaming response" />}
+    </div> : <div className="user-content">{message.content}</div>}
+    {message.sources.length > 0 && <div className="source-list" aria-label="Document sources">{message.sources.map((source) =>
+      <button className="attachment-chip" key={source.label} title={`Excerpt ${source.position}`}
+        onClick={() => showDocument({ id: source.document_id, filename: source.filename })}>
+        <FileText size={14} />[{source.label}] {source.filename}
+      </button>)}</div>}
+    {message.status !== "complete" && <span className="message-status">{message.status === "stopped" ? "Generation stopped" : "Response interrupted"}</span>}
+    {!live && <div className="message-tools">
+      <Button size="icon" variant="ghost" title="Copy message" aria-label="Copy message" onClick={async () => {
+        if (await onCopy(message.content)) { setCopied(true); window.setTimeout(() => setCopied(false), 1200); }
+      }}><Copy size={15} /></Button>{copied && <small role="status">Copied</small>}
+      {onEdit && <Button size="icon" variant="ghost" title="Edit and resend" aria-label="Edit and resend" onClick={onEdit} disabled={busy}><Edit3 size={15} /></Button>}
+      {last && onRegenerate && <Button size="icon" variant="ghost" title={assistant ? "Regenerate response" : "Retry response"}
+        aria-label={assistant ? "Regenerate response" : "Retry response"} onClick={onRegenerate} disabled={busy}><RotateCcw size={15} /></Button>}
+    </div>}
+  </article>;
+}
+
+export function Chat({ user, threadId, project, providers, revision, setThread, deleted, refresh, setRunning,
+  openMenu, showProviders, showMemory }: Props) {
+  const [detail, setDetail] = useState<ThreadDetail | null>(null);
+  const [draft, setDraft] = useState("");
+  const [pending, setPending] = useState<Pending[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [started, setStarted] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [live, setLive] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [route, setRoute] = useState<Route | null>(null);
+  const [automatic, setAutomatic] = useState(user.auto_route);
+  const [providerId, setProviderId] = useState("");
+  const [modelId, setModelId] = useState("");
+  const [editing, setEditing] = useState<Message | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [preview, setPreview] = useState<Attachment | null>(null);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [showBottom, setShowBottom] = useState(false);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const footer = useRef<HTMLDivElement>(null);
+  const working = useRef(false);
+  const skipThread = useRef<string | null>(null);
+  const nearBottom = useRef(true);
+  const activeProviders = providers.filter((provider) => provider.enabled);
+  const selected = activeProviders.find((provider) => provider.id === providerId) || activeProviders[0];
+  const selectedModel = selected?.models.find((model) => model.id === modelId) || selected?.models[0];
+  const remote = detail?.generation_active && !busy;
+  const locked = busy || Boolean(remote);
+  const messages = detail?.messages || [];
+  const title = detail?.conversation.title || "New chat";
+
+  useEffect(() => {
+    if (threadId && skipThread.current === threadId) { skipThread.current = null; return; }
+    if (working.current) return;
+    let alive = true;
+    queueMicrotask(() => {
+      if (!alive) return;
+      setDetail(null); setError(""); setRoute(null); setNotice(""); setDraft(""); setPending([]);
+      setAutomatic(user.auto_route); setProviderId(""); setModelId("");
+      nearBottom.current = true;
+      if (threadId) setLoading(true); else setLoading(false);
+    });
+    if (threadId) api<ThreadDetail>(`/conversations/${threadId}`).then((data) => {
+      if (alive) setDetail(data);
+    }).catch((cause) => { if (alive) setError(errorText(cause)); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+    // The user's default is applied when opening a conversation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadId, revision]);
+
+  useEffect(() => {
+    if (!remote || !threadId) return;
+    let alive = true;
+    const timer = window.setInterval(() => {
+      api<ThreadDetail>(`/conversations/${threadId}`).then((data) => {
+        if (alive) {
+          setDetail(data);
+          if (!data.generation_active) setStopping(false);
+        }
+      }).catch((cause) => { if (alive) setError(errorText(cause)); });
+    }, 1200);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [remote, threadId]);
+
+  useEffect(() => { if (nearBottom.current) footer.current?.scrollIntoView({ block: "end" }); }, [messages.length, live, loading]);
+  useEffect(() => {
+    const element = input.current;
+    if (element) { element.style.height = "auto"; element.style.height = `${Math.min(element.scrollHeight, 156)}px`; }
+  }, [draft]);
+
+  function addFiles(files: FileList | null) {
+    if (!files) return;
+    const incoming = Array.from(files);
+    if (incoming.some((file) => file.size > 10 * 1024 * 1024)) {
+      setError("Documents must be 10 MiB or smaller.");
+      return;
+    }
+    if (pending.length + incoming.length > 8) {
+      setError("Attach up to eight documents per message.");
+      return;
+    }
+    setError("");
+    setPending((items) => [...items, ...incoming.map((file) => ({ file }))]);
+    if (fileInput.current) fileInput.current.value = "";
+  }
+
+  async function run(action: Generate["action"], content?: string, messageId?: string) {
+    if (working.current || locked) return;
+    if (!activeProviders.length || !automatic && (!selected || !selectedModel)) {
+      setError("Connect and enable an AI provider before sending a message.");
+      return;
+    }
+    working.current = true; setBusy(true); setRunning(true); setError(""); setNotice(""); setLive(""); setRoute(null);
+    setStarted(false); nearBottom.current = true;
+    let targetId = threadId;
+    let accepted = false;
+    let requestOpened = false;
+    try {
+      let selectedThread = detail?.conversation;
+      if (!targetId) {
+        selectedThread = await api<Thread>("/conversations", "POST", { project_id: project?.id || null });
+        targetId = selectedThread.id;
+        skipThread.current = targetId;
+        setThread(selectedThread);
+        setDetail({ conversation: selectedThread, messages: [], summary: "", generation_active: false });
+      }
+      const attached: Attachment[] = [];
+      if (action === "send") {
+        for (const [index, item] of pending.entries()) {
+          const saved = item.uploaded || await upload(item.file, project?.id || null, targetId);
+          attached.push(saved);
+          if (!item.uploaded) setPending((current) => current.map((row, i) => i === index ? { ...row, uploaded: saved } : row));
+        }
+      }
+      const target = targetId;
+      const payload: Generate = { action, content, message_id: messageId, document_ids: attached.map((item) => item.id), automatic,
+        ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) };
+      requestOpened = true;
+      await generate(target, payload, (event) => {
+        if (event.type === "start") {
+          accepted = true; setStarted(true);
+          if (action === "send") { setDraft(""); setPending([]); }
+          setDetail((old) => {
+            if (!old) return old;
+            let next = [...old.messages];
+            const index = next.findIndex((message) => message.id === messageId);
+            if (action === "regenerate" && index !== -1) next = next.slice(0, index + (next[index].role === "user" ? 1 : 0));
+            if (action === "edit" && index !== -1) next = [...next.slice(0, index), { ...next[index], content: content || "" }];
+            if (action === "send") next.push({ id: "pending-user", role: "user",
+              content: content || "Please review the attached documents.", attachments: attached, sources: [], status: "complete" });
+            return { ...old, messages: next };
+          });
+        } else if (event.type === "route") {
+          setRoute(event);
+          setNotice(event.fallback ? `Switched to ${event.provider} · ${event.model}` : "");
+        } else if (event.type === "delta") setLive((current) => current + event.text);
+        else if (event.type === "error") setError(event.message);
+        else if (event.type === "notice") setNotice(event.message);
+        else if (event.type === "done" && event.message) {
+          const message = event.message;
+          setDetail((old) => old && ({ ...old, messages: [...old.messages, message] }));
+          setLive("");
+        }
+      });
+    } catch (cause) { setError(errorText(cause)); }
+    finally {
+      if (targetId && requestOpened) {
+        try { setDetail(await api<ThreadDetail>(`/conversations/${targetId}`)); }
+        catch (cause) { setError((previous) => previous || errorText(cause)); }
+      }
+      if (accepted || targetId !== threadId) void refresh();
+      working.current = false;
+      setLive(""); setBusy(false); setStarted(false); setStopping(false); setRunning(false);
+    }
+  }
+
+  async function stop() {
+    if (!threadId || stopping) return;
+    setStopping(true);
+    try {
+      const result = await api<{ stopping: boolean }>(`/conversations/${threadId}/stop`, "POST");
+      if (!result.stopping) setStopping(false);
+    } catch (cause) { setError(errorText(cause)); setStopping(false); }
+  }
+
+  async function remove() {
+    if (!threadId) return;
+    setDeleteBusy(true); setDeleteError("");
+    try { await api(`/conversations/${threadId}`, "DELETE"); setDeleting(false); deleted(); }
+    catch (cause) { setDeleteError(errorText(cause)); }
+    finally { setDeleteBusy(false); }
+  }
+
+  async function copy(value: string) {
+    try { await navigator.clipboard.writeText(value); return true; }
+    catch { setError("Clipboard access is unavailable."); return false; }
+  }
+  function scrollDown() { nearBottom.current = true; footer.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }
+
+  return <div className="chat-view">
+    <header className="workspace-topbar">
+      <Button size="icon" variant="ghost" className="mobile-menu" aria-label="Open navigation" onClick={openMenu}><Menu size={20} /></Button>
+      <span className="topbar-icon"><MessageSquare size={17} /></span><span className="topbar-title">{project ? `${project.name} / ${title}` : title}</span>
+      <span className="topbar-spacer" />
+      <button className="memory-indicator" onClick={showMemory} title="Open memories">
+        <span className={user.memory_enabled ? "live-dot" : "off-dot"} />{user.memory_enabled ? "Memory active" : "Memory paused"}
+      </button>
+      {threadId && !loading && detail && <details className="menu-popover">
+        <summary aria-label="Conversation options"><MoreHorizontal size={21} /></summary>
+        <div className="popover-content align-right">
+          <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setSummaryOpen(true); }}><Brain size={15} />Conversation summary</button>
+          <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setRenaming(true); }}><Edit3 size={15} />Rename conversation</button>
+          <button type="button" disabled={locked} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setDeleting(true); }}><Trash2 size={15} />Delete conversation</button>
+        </div>
+      </details>}
+    </header>
+    <div className="chat-scroll" ref={scroller} onScroll={() => {
+      const el = scroller.current;
+      if (!el) return;
+      nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 110;
+      setShowBottom(!nearBottom.current);
+    }}>
+      {loading ? <div className="chat-loading"><Spinner label="Loading conversation…" /></div> :
+        !messages.length && !busy ? <div className="chat-welcome">
+          <div className="hero-mark-wrap"><Mark className="hero-mark" /></div>
+          <h1>{project ? `What’s next for ${project.name}?` : `How can I help, ${user.name.split(/\s+/)[0]}?`}</h1>
+          <p>{project ? "Start a conversation with this project’s instructions, memory, and files." :
+            "Chat with any connected model. Relay carries your context across conversations."}</p>
+          <div className="prompt-grid">{prompts.map((prompt) => <button type="button" key={prompt.title} className="prompt-card"
+            onClick={() => {
+              setDraft(prompt.text);
+              requestAnimationFrame(() => {
+                input.current?.focus();
+                if (prompt.focusEnd) input.current?.setSelectionRange(prompt.text.length, prompt.text.length);
+              });
+              if (prompt.attach) fileInput.current?.click();
+            }}><span>{prompt.icon}</span>{prompt.title}<ArrowRight className="prompt-arrow" size={15} /></button>)}</div>
+        </div> : <div className="message-list">
+          {messages.map((message, index) => <MessageBody key={message.id} message={message} busy={locked} last={index === messages.length - 1}
+            onCopy={copy} showDocument={setPreview} onEdit={message.role === "user" ? () => setEditing(message) : undefined}
+            onRegenerate={() => void run("regenerate", undefined, message.id)} />)}
+          {live && <MessageBody message={{ id: "live", role: "assistant", content: live, status: "complete",
+            provider: route?.provider, model: route?.model, sources: [], attachments: [] }} live busy last={false} onCopy={copy} showDocument={setPreview} />}
+          {locked && !live && <Spinner label={started || remote ? "Waiting for the model…" : "Preparing your message…"} />}
+        </div>}
+      <div ref={footer} />
+    </div>
+    <div className="composer-dock">
+      {showBottom && <Button size="icon" variant="secondary" className="jump-bottom" aria-label="Scroll to latest message" onClick={scrollDown}><ArrowDown size={17} /></Button>}
+      <div className="composer-wrap">
+        <FormError value={error} />
+        {notice && <div className="route-note" role="status"><GitBranch size={15} />{notice}</div>}
+        {!activeProviders.length && <div className="provider-hint"><CircleHelp size={15} /> Connect a provider to start chatting.
+          <button type="button" onClick={showProviders}>Manage providers <ArrowRight size={14} /></button></div>}
+        <form className="composer" onSubmit={(event: FormEvent) => { event.preventDefault(); if (draft.trim() || pending.length) void run("send", draft.trim()); }}>
+          <div className="composer-files">{pending.map((item, i) => <span className="attachment-chip" key={`${item.file.name}-${i}`}>
+            <FileText size={14} />{item.file.name}<button type="button" aria-label={`Remove ${item.file.name}`} disabled={busy}
+              onClick={() => setPending((current) => current.filter((_, index) => index !== i))}><X size={14} /></button></span>)}</div>
+          <textarea ref={input} rows={1} aria-label="Message Relay" value={draft} maxLength={24000}
+            placeholder="Message Relay…" disabled={loading || locked} onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                if (draft.trim() || pending.length) void run("send", draft.trim());
+              }
+            }} />
+          <div className="composer-actions">
+            <input className="visually-hidden" ref={fileInput} type="file" accept={acceptedFiles} multiple
+              aria-label="Attach files" onChange={(event) => addFiles(event.target.files)} tabIndex={-1} />
+            <Button variant="ghost" size="icon" type="button" title="Attach documents" aria-label="Attach documents"
+              disabled={locked || loading} onClick={() => fileInput.current?.click()}><Paperclip size={18} /></Button>
+            <div className="composer-divider" />
+            <details className="menu-popover model-popover">
+              <summary aria-label="Model and provider selection"><GitBranch size={17} />
+                <span>{automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
+              <div className="popover-content model-menu">
+                <label className="settings-toggle"><span><strong>Automatic routing</strong><small>Use provider priority and availability</small></span>
+                  <input type="checkbox" aria-label="Automatic routing" className="switch" checked={automatic} disabled={locked}
+                    onChange={(event) => setAutomatic(event.target.checked)} /></label>
+                {!automatic && <>
+                  <label>Provider<select aria-label="Provider" className="field-input" value={selected?.id || ""} disabled={locked}
+                    onChange={(event) => { setProviderId(event.target.value); setModelId(""); }}>
+                    {!activeProviders.length && <option value="">No enabled providers</option>}
+                    {activeProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+                  </select></label>
+                  <label>Model<select aria-label="Model" className="field-input" value={selectedModel?.id || ""} disabled={locked}
+                    onChange={(event) => setModelId(event.target.value)}>
+                    {selected?.models.map((model) => <option key={model.id} value={model.id}>{model.id}</option>)}
+                  </select></label>
+                </>}
+              </div>
+            </details>
+            <span className="topbar-spacer" />
+            {locked ? <Button type="button" size="icon" className="send-button" title="Stop generation" aria-label="Stop generation"
+              disabled={stopping || !(started || remote)} onClick={() => void stop()}><Square size={16} fill="currentColor" /></Button> :
+              <Button type="submit" size="icon" className="send-button" title="Send message" aria-label="Send message"
+                disabled={loading || !activeProviders.length || !(draft.trim() || pending.length)}><ArrowUp size={20} /></Button>}
+          </div>
+        </form>
+      </div>
+    </div>
+    {editing && <Modal title="Edit and resend" description="Resending replaces later messages and removes memories learned from the replaced turns." close={() => setEditing(null)}>
+      <form className="editor-form" onSubmit={(event) => {
+        event.preventDefault(); const text = String(new FormData(event.currentTarget).get("content")).trim();
+        if (text) { setEditing(null); void run("edit", text, editing.id); }
+      }}><label>Message<Textarea name="content" rows={5} defaultValue={editing.content} required maxLength={24000} /></label>
+        <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setEditing(null)}>Cancel</Button>
+          <Button type="submit"><ArrowUp size={16} />Resend</Button></div></form>
+    </Modal>}
+    {renaming && threadId && <RenameForm id={threadId} title={title} close={() => setRenaming(false)}
+      saved={(next) => { setRenaming(false); setDetail((old) => old && ({ ...old, conversation: { ...old.conversation, title: next } })); void refresh(); }} />}
+    {deleting && <Confirm title="Delete conversation?" description="This removes its messages, chat attachments, and linked memories learned in this chat."
+      busy={deleteBusy} error={deleteError} onConfirm={() => void remove()} close={() => { if (!deleteBusy) setDeleting(false); }} />}
+    {summaryOpen && <Modal title="Conversation summary" close={() => setSummaryOpen(false)}>
+      <p className="summary-text">{detail?.summary || "Relay summarizes earlier messages as the conversation grows."}</p></Modal>}
+    {preview && <DocumentPreview document={preview} close={() => setPreview(null)} />}
+  </div>;
+}

@@ -1,0 +1,392 @@
+import asyncio
+import io
+import json
+import os
+import selectors
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+from docx import Document
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from app.adapters import retry_delay
+from app.config import Settings
+from app.db import one
+from app.extract import DocumentError
+from app.main import create_app
+from app.memory import Transfer, append_summary, memory_candidate
+from app.models import GenerateInput, ModelConfig
+from app.workspace import parse_document, split_text
+
+HEADERS = {"X-Workspace-Request": "1"}
+BACKEND = Path(__file__).resolve().parents[1]
+ORIGIN = "http://relay.test"
+
+
+def run(coroutine):
+    factory = (lambda: asyncio.SelectorEventLoop(selectors.SelectSelector())) if os.name == "nt" else None
+    return asyncio.run(coroutine, loop_factory=factory)
+
+
+def test_stop_and_budget_helpers():
+    assert retry_delay("120") == 120
+    assert retry_delay("12000") == 3600
+    assert retry_delay(None) == 30
+    assert memory_candidate("Remember that our release color is cedar.") == (
+        "our release color is cedar.", "our release color is cedar.", "fact",
+    )
+    assert memory_candidate("I prefer line diagrams.")[2] == "preference"
+    assert memory_candidate("Can you remember our color?") is None
+    assert memory_candidate("Remember that we picked blue?") is None
+    with pytest.raises(ValueError):
+        GenerateInput(content="Hello", automatic=True, model="named-model")
+    with pytest.raises(ValueError):
+        ModelConfig(id="bad", context_window=4096, max_output=4096)
+    summary = append_summary("", [{"role": "user", "content": "a detail " * 350}] * 25)
+    assert len(summary.splitlines()) < 25
+    recent = [{"role": "user", "content": "print('kept')\n" * 2000}]
+    transfer = Transfer(summary, recent, "", None, [], [])
+    context = transfer.package(ModelConfig(id="model", context_window=4096).model_dump())
+    assert context.token_count < 1850
+    assert context.messages[-1]["content"].startswith("print('kept')")
+
+
+def test_document_formats_and_overlap():
+    assert parse_document("app,code\nRelay,123".encode(), ".csv").endswith("Relay,123")
+    assert parse_document("Project instructions".encode("utf-16"), ".txt") == "Project instructions"
+    assert parse_document(b"# Project\nUse the approved palette.", ".md").startswith("# Project")
+    assert parse_document(b"def greet():\n    return 'Hello'", ".py").startswith("def greet")
+    assert len(list(split_text("One two three. " * 300))) > 1
+    doc = Document()
+    doc.add_paragraph("Cedar release notes")
+    table = doc.add_table(rows=1, cols=2)
+    table.rows[0].cells[0].text = "Priority"
+    table.rows[0].cells[1].text = "High"
+    output = io.BytesIO()
+    doc.save(output)
+    assert "Priority | High" in parse_document(output.getvalue(), ".docx")
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200, height=200)
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 20 120 Td (Cedar notes) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): DictionaryObject({
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }),
+        }),
+    })
+    output = io.BytesIO()
+    writer.write(output)
+    assert parse_document(output.getvalue(), ".pdf") == "Cedar notes"
+    with pytest.raises(DocumentError):
+        parse_document(b"not a PDF", ".pdf")
+    with pytest.raises(DocumentError):
+        parse_document(b"A\0B", ".txt")
+
+
+def response_json(response, status=200):
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+def sse(*events):
+    return httpx.Response(200, content="".join(
+        "data: " + (event if isinstance(event, str) else json.dumps(event)) + "\n\n" for event in events
+    ))
+
+
+def provider_payload(kind, model, priority):
+    return {
+        "kind": kind, "name": kind.title(), "api_key": None if kind == "ollama" else "test-fake-credential",
+        "models": [{"id": model, "input_price": 1, "output_price": 2}],
+        "priority": priority,
+    }
+
+
+async def register(client, name):
+    email = f"{uuid4().hex}@example.test"
+    response = await client.post("/api/auth/register", json={
+        "name": name, "email": email, "password": "a-test-password-with-entropy",
+    })
+    user = response_json(response, 201)
+    cookie = response.headers["set-cookie"]
+    assert "HttpOnly" in cookie and "SameSite=lax" in cookie
+    return user
+
+
+def integration_settings():
+    database_url = os.getenv("TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("Set TEST_DATABASE_URL to run the PostgreSQL and pgvector integration suite.")
+    return Settings(
+        database_url=database_url, credential_key=Fernet.generate_key().decode(),
+        redis_url=os.getenv("TEST_REDIS_URL"), origins=(ORIGIN,),
+        embedding_cache=os.getenv("EMBEDDING_CACHE", str(BACKEND.parent / ".local" / "embeddings")),
+        db_pool_size=int(os.getenv("TEST_DB_POOL_SIZE", "4")),
+    )
+
+
+def test_context_transfer_isolation_and_usage():
+    settings = integration_settings()
+    calls = []
+    blocked_kind = {"anthropic"}
+
+    def provider(request):
+        payload = json.loads(request.content) if request.content else {}
+        host = request.url.host
+        calls.append((host, payload))
+        if request.method == "GET":
+            if host == "127.0.0.1":
+                return httpx.Response(200, json={"models": [{"name": "test-ollama"}]})
+            return httpx.Response(200, json={"data": [{"id": "test-openai"}]})
+        if host == "api.anthropic.com":
+            if "anthropic" in blocked_kind:
+                return httpx.Response(429, headers={"Retry-After": "60"})
+            return sse({"type": "message_start", "message": {"usage": {"input_tokens": 22}}},
+                       {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Claude reply"}},
+                       {"type": "message_delta", "usage": {"output_tokens": 4}}, {"type": "message_stop"})
+        if host == "generativelanguage.googleapis.com":
+            assert request.url.params["alt"] == "sse"
+            assert request.headers["x-goog-api-key"] == "test-fake-credential"
+            return sse(
+                {"candidates": [{"content": {"parts": [{"text": "Cedar release. [D1]"}]}}]},
+                {"candidates": [{"finishReason": "STOP"}],
+                 "usageMetadata": {"promptTokenCount": 75, "candidatesTokenCount": 8, "thoughtsTokenCount": 3}},
+            )
+        if host == "api.openai.com":
+            token = {"choices": [{"delta": {"content": "OpenAI reply"}}]}
+            return sse(token, {"choices": [], "usage": {"prompt_tokens": 42, "completion_tokens": 5}}, "[DONE]")
+        return httpx.Response(200, json={"message": {"content": "Ollama reply"}, "done": True,
+                                         "prompt_eval_count": 34, "eval_count": 5})
+
+    async def exercise():
+        app = create_app(settings, transport=httpx.MockTransport(provider))
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                user = await register(owner, "First user")
+                await register(other, "Other user")
+                refused = await owner.post("/api/projects", headers={"Origin": "http://different.test"}, json={"name": "Bad origin"})
+                assert refused.status_code == 403
+                broken = await owner.post("/api/providers", json={
+                    **provider_payload("openai", "test-openai", 10), "priority": -1, "api_key": "validation-secret",
+                })
+                assert broken.status_code == 422 and "validation-secret" not in broken.text
+                claude = response_json(await owner.post("/api/providers", json=provider_payload("anthropic", "test-claude", 1)), 201)
+                gemini = response_json(await owner.post("/api/providers", json=provider_payload("gemini", "test-gemini", 2)), 201)
+                openai = response_json(await owner.post("/api/providers", json=provider_payload("openai", "test-openai", 3)), 201)
+                ollama = response_json(await owner.post("/api/providers", json=provider_payload("ollama", "test-ollama", 4)), 201)
+                checked = response_json(await owner.post(f"/api/providers/{openai['id']}/check"))
+                assert checked["models"] == ["test-openai"] and checked["provider"]["availability"] == "available"
+                assert "secret" not in claude and "api_key" not in claude and claude["has_key"]
+                async with app.state.db.connection() as conn:
+                    row = await one(conn, "SELECT secret FROM providers WHERE user_id = %s LIMIT 1", (user["id"],))
+                    assert row["secret"] != "test-fake-credential"
+                project = response_json(await owner.post("/api/projects", json={
+                    "name": "Cedar", "instructions": "Start the release summary with the decision.",
+                }), 201)
+                different_project = response_json(await owner.post("/api/projects", json={"name": "Other project"}), 201)
+                private = response_json(await owner.post("/api/memories", json={
+                    "title": "Private other project", "content": "Cedar private-token-9483.", "category": "decision",
+                    "project_id": different_project["id"],
+                }), 201)
+                personal = response_json(await owner.post("/api/memories", json={
+                    "title": "Cedar release style", "content": "The Cedar release summary uses concise language.",
+                    "category": "preference",
+                }), 201)
+                saved = response_json(await owner.put(f"/api/memories/{personal['id']}", json={
+                    "title": personal["title"], "content": personal["content"] + " Use plain words.", "category": "preference",
+                }))
+                assert saved["content"].endswith("Use plain words.")
+                thread = response_json(await owner.post("/api/conversations", json={"project_id": project["id"]}), 201)
+                thread_path = f"/api/conversations/{thread['id']}"
+                document = response_json(await owner.post(
+                    "/api/documents", data={"project_id": project["id"], "conversation_id": thread["id"]},
+                    files={"file": ("release.md", b"# Cedar release\n\nThe launch is scheduled for Tuesday.", "text/markdown")},
+                ), 201)
+                wrong = response_json(await owner.post("/api/conversations", json={"project_id": different_project["id"]}), 201)
+                invalid_attachment = await owner.post(f"/api/conversations/{wrong['id']}/generate", json={
+                    "content": "Cedar release", "document_ids": [document["id"]],
+                })
+                assert invalid_attachment.status_code == 404
+
+                first = await owner.post(f"{thread_path}/generate", json={
+                    "content": "Remember that the Cedar release palette uses apricot.", "document_ids": [document["id"]],
+                })
+                assert first.status_code == 200 and "Cedar release. [D1]" in first.text
+                assert '"fallback": true' in first.text
+                transferred = calls[-1][1]
+                context = transferred["systemInstruction"]["parts"][0]["text"]
+                assert "Cedar release style" in context and "scheduled for Tuesday" in context
+                assert "Start the release summary" in context and "private-token-9483" not in context
+                assert transferred["contents"][-1]["role"] == "user"
+                recall = response_json(await owner.get("/api/memories"))
+                assert any("palette uses apricot" in row["content"] and row["project_id"] == project["id"] for row in recall)
+                previous_calls = len(calls)
+                explicit = await owner.post(f"{thread_path}/generate", json={
+                    "content": "Manual retrieval", "automatic": False, "provider_id": claude["id"], "model": "test-claude",
+                })
+                assert explicit.status_code == 200 and "cooling down" in explicit.text
+                assert len(calls) == previous_calls
+                switched = await owner.post(f"{thread_path}/generate", json={
+                    "content": "What is the Cedar release palette?", "automatic": False,
+                    "provider_id": openai["id"], "model": "test-openai",
+                })
+                assert switched.status_code == 200 and "OpenAI reply" in switched.text
+                prompt = calls[-1][1]["messages"]
+                assert any("palette uses apricot" in item["content"] for item in prompt)
+                assert any(item["role"] == "assistant" and "Cedar release." in item["content"] for item in prompt)
+                chat = response_json(await owner.get(thread_path))
+                assert chat["messages"][1]["sources"][0]["filename"] == "release.md"
+                last = chat["messages"][-1]
+                regenerated = await owner.post(f"{thread_path}/generate", json={
+                    "action": "regenerate", "message_id": last["id"], "automatic": False,
+                    "provider_id": ollama["id"], "model": "test-ollama",
+                })
+                assert "Ollama reply" in regenerated.text
+                edited = await owner.post(f"{thread_path}/generate", json={
+                    "action": "edit", "message_id": chat["messages"][0]["id"], "content": "Read the Cedar release attachment.",
+                    "automatic": False, "provider_id": gemini["id"], "model": "test-gemini",
+                })
+                assert edited.status_code == 200 and "event: done" in edited.text
+                after = response_json(await owner.get(thread_path))
+                assert len(after["messages"]) == 2 and after["messages"][0]["content"].startswith("Read the")
+                assert after["messages"][0]["attachments"][0]["id"] == document["id"]
+                assert all("palette uses apricot" not in item["content"] for item in response_json(await owner.get("/api/memories")))
+                assert response_json(await owner.get("/api/conversations?q=attachment"))[0]["id"] == thread["id"]
+                totals = response_json(await owner.get("/api/usage"))["totals"]
+                assert totals["fallbacks"] == 1 and totals["requests"] == 5
+                assert totals["input_tokens"] == 226 and totals["output_tokens"] == 32
+                assert totals["estimated_cost"] == pytest.approx(0.000246)
+
+                assert (await other.get(thread_path)).status_code == 404
+                assert (await other.get(f"/api/documents/{document['id']}")).status_code == 404
+                assert (await other.post(f"/api/providers/{claude['id']}/check")).status_code == 404
+                assert response_json(await other.get("/api/memories")) == []
+                assert (await owner.delete(f"/api/memories/{private['id']}")).status_code == 204
+                assert (await owner.post("/api/auth/logout")).status_code == 204
+                assert (await owner.get("/api/auth/me")).status_code == 401
+
+    run(exercise())
+
+
+class PausedOllama(httpx.AsyncByteStream):
+    def __init__(self, started):
+        self.started = started
+
+    async def __aiter__(self):
+        yield b'{"message":{"content":"Partial response"},"done":false}\n'
+        self.started.set()
+        await asyncio.sleep(45)
+        yield b'{"done":true}\n'
+
+
+def test_transient_failure_retries_and_transfers_summary():
+    settings = integration_settings()
+    degraded = False
+    calls = []
+
+    def provider(request):
+        payload = json.loads(request.content)
+        calls.append((request.url.host, payload))
+        if request.url.host == "api.anthropic.com":
+            if degraded:
+                return httpx.Response(503)
+            return sse({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Claude response."}},
+                       {"type": "message_stop"})
+        return httpx.Response(200, json={"message": {"content": "Ollama recovered the thread."}, "done": True})
+
+    async def exercise():
+        nonlocal degraded
+        app = create_app(settings, transport=httpx.MockTransport(provider))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                await register(client, "Summary tester")
+                primary = response_json(await client.post(
+                    "/api/providers", json=provider_payload("anthropic", "test-claude", 1),
+                ), 201)
+                response_json(await client.post("/api/providers", json=provider_payload("ollama", "test-ollama", 2)), 201)
+                thread = response_json(await client.post("/api/conversations", json={}), 201)
+                path = f"/api/conversations/{thread['id']}"
+                for index in range(7):
+                    response = await client.post(f"{path}/generate", json={"content": f"Milestone {index} uses the cedar schedule."})
+                    assert response.status_code == 200 and "Claude response." in response.text
+                before = response_json(await client.get(path))
+                assert "Milestone 0" in before["summary"]
+                calls.clear()
+                degraded = True
+                recovered = await client.post(f"{path}/generate", json={"content": "Continue from our previous milestones."})
+                assert "Ollama recovered the thread." in recovered.text and recovered.text.count("Retrying") == 2
+                assert [host for host, _ in calls] == ["api.anthropic.com"] * 3 + ["127.0.0.1"]
+                sent = calls[-1][1]["messages"]
+                assert "Milestone 0" in sent[0]["content"]
+                assert any(message["role"] == "assistant" and message["content"] == "Claude response." for message in sent[1:])
+                connections = response_json(await client.get("/api/providers"))
+                assert next(row for row in connections if row["id"] == primary["id"])["unavailable_until"]
+    run(exercise())
+
+
+def test_stop_persists_partial_and_releases_conversation():
+    settings = integration_settings()
+
+    async def exercise():
+        started = asyncio.Event()
+        app = create_app(settings, transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=PausedOllama(started)),
+        ))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                await register(client, "Stop tester")
+                await client.post("/api/providers", json=provider_payload("ollama", "test-ollama", 1))
+                thread = response_json(await client.post("/api/conversations", json={}), 201)
+                path = f"/api/conversations/{thread['id']}"
+                task = asyncio.create_task(client.post(f"{path}/generate", json={"content": "Start generation."}))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=8)
+                    duplicate = await client.post(f"{path}/generate", json={"content": "A parallel turn."})
+                    assert duplicate.status_code == 409
+                    assert response_json(await client.post(f"{path}/stop"))["stopping"]
+                    response = await asyncio.wait_for(task, timeout=6)
+                    assert '"status": "stopped"' in response.text
+                    saved = response_json(await client.get(path))
+                    assert not saved["generation_active"]
+                    assert saved["messages"][-1]["content"] == "Partial response"
+                    assert saved["messages"][-1]["status"] == "stopped"
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+    run(exercise())
+
+
+def test_redis_limiter_shared_by_process_clients():
+    url = os.getenv("TEST_REDIS_URL")
+    if not url:
+        pytest.skip("Set TEST_REDIS_URL to run the shared rate limiter test.")
+
+    async def exercise():
+        from app.limits import Limits
+
+        first, second = Limits(url), Limits(url)
+        key = f"verification:{uuid4()}"
+        try:
+            assert await first.take(key, 2, seconds=300)
+            assert await second.take(key, 2, seconds=300)
+            assert not await first.take(key, 2, seconds=300)
+        finally:
+            await first.redis.aclose()
+            await second.redis.aclose()
+
+    run(exercise())
