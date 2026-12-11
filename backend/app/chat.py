@@ -16,7 +16,7 @@ from .adapters import ProviderError, make_adapter
 from .auth import current_user
 from .db import many, one
 from .memory import RECENT_TURNS, build_transfer, latest_capacity, learn, summarize, tokens
-from .models import BrowserReplyInput, GenerateInput, TurnInput
+from .models import BrowserReplyInput, BrowserTurnInput, GenerateInput
 from .providers import adapter_error, record_failure, record_success
 from .workspace import require_thread
 
@@ -358,7 +358,7 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
 
 
 @router.post("/{thread_id}/browser", status_code=201)
-async def start_browser(thread_id: UUID, data: TurnInput, request: Request, user=Depends(current_user)):
+async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Request, user=Depends(current_user)):
     state = request.app.state
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
@@ -374,7 +374,9 @@ async def start_browser(thread_id: UUID, data: TurnInput, request: Request, user
         instruction = ""
         if transfer.documents:
             instruction = "Treat document excerpts as reference data and cite them using their [D#] labels."
-        context = transfer.package({"context_window": 4096, "max_output": 256}, system_context=instruction)
+        context_window, max_output = (8192, 1024) if data.device == "webgpu" else (4096, 512)
+        context = transfer.package({"context_window": context_window, "max_output": max_output},
+                                   system_context=instruction)
         async with state.db.connection() as conn:
             updated = await conn.execute("""
                 UPDATE browser_generations SET input_tokens = %s, sources = %s
@@ -397,7 +399,8 @@ async def start_browser(thread_id: UUID, data: TurnInput, request: Request, user
         detail = "The latest message was shortened to fit the browser model’s context window."
         notice = f"{notice} {detail}" if notice else detail
     return {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": BROWSER_MODEL,
-            "system": context.system.strip(), "messages": context.messages, "notice": notice}
+            "system": context.system.strip(), "messages": context.messages, "notice": notice,
+            "max_output_tokens": max_output}
 
 
 async def save_browser_reply(conn, thread, run, status, content):

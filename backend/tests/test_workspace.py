@@ -313,6 +313,7 @@ def test_browser_turns_transfer_context_and_save_once():
                 assert response_json(await owner.get(path))["messages"] == []
 
                 turn = response_json(await owner.post(f"{path}/browser", json=payload), 201)
+                assert turn["max_output_tokens"] == 512
                 assert "Use the library release notes" in turn["system"] and "reopens on Tuesday" in turn["system"]
                 assert turn["messages"][-1] == {"role": "user", "content": payload["content"]}
                 assert (await owner.post(f"{path}/browser", json=payload)).status_code == 409
@@ -328,9 +329,12 @@ def test_browser_turns_transfer_context_and_save_once():
                 assert any("reopens on Tuesday" in item["content"]
                            for item in response_json(await owner.get("/api/memories")))
 
+                long_prompt = "When does the library reopen? " + "Context. " * 1050 + "End of notes."
                 followup = response_json(await owner.post(f"{path}/browser", json={
-                    "content": "When does the library reopen?",
+                    "content": long_prompt, "device": "webgpu",
                 }), 201)
+                assert followup["max_output_tokens"] == 1024
+                assert followup["messages"][-1]["content"] == long_prompt
                 assert {"role": "assistant", "content": saved["content"]} in followup["messages"]
                 assert response_json(await owner.post(f"{path}/stop"))["stopping"]
                 stopped = response_json(await owner.put(f"{path}/browser/{followup['generation_id']}", json=result))
@@ -339,8 +343,10 @@ def test_browser_turns_transfer_context_and_save_once():
                 assert len(chat["messages"]) == 3 and not chat["generation_active"]
 
                 edited = response_json(await owner.post(f"{path}/browser", json={
-                    "action": "edit", "message_id": chat["messages"][-1]["id"], "content": "Quote the notes.",
+                    "action": "edit", "message_id": chat["messages"][-1]["id"], "content": long_prompt,
                 }), 201)
+                assert len(edited["messages"][-1]["content"]) < len(long_prompt)
+                assert "shortened" in edited["notice"]
                 partial = response_json(await owner.put(f"{path}/browser/{edited['generation_id']}", json={
                     "status": "stopped", "content": "The library",
                 }))["message"]

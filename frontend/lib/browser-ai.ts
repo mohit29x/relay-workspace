@@ -1,8 +1,12 @@
 import { api, ApiError, type Message, type StreamEvent, type Turn } from "./api";
 
 export type BrowserPrompt = { role: "system" | "user" | "assistant"; content: string };
-export type ModelRequest = { type: "load" } | { type: "generate"; prompts: BrowserPrompt[] };
+export type BrowserDevice = "wasm" | "webgpu";
+export type ModelRequest =
+  | { type: "load"; preferGpu: boolean }
+  | { type: "generate"; prompts: BrowserPrompt[]; maxOutputTokens: number };
 export type ModelEvent =
+  | { type: "device"; device: BrowserDevice }
   | { type: "progress"; percent: number }
   | { type: "delta"; text: string }
   | { type: "ready" | "done" }
@@ -15,6 +19,7 @@ type BrowserTurn = {
   system: string;
   messages: BrowserPrompt[];
   notice: string | null;
+  max_output_tokens: number;
 };
 type BrowserStatus = "complete" | "stopped" | "interrupted";
 type BrowserReply = { status: BrowserStatus; message: Message | null; notice?: string };
@@ -26,7 +31,8 @@ export function supportsBrowserAI() {
 
 export class BrowserModel {
   private worker: Worker | null = null;
-  private loaded = false;
+  private device: BrowserDevice | null = null;
+  private preferGpu = true;
 
   private request(
     data: ModelRequest, signal: AbortSignal, receive: (event: ModelEvent) => void,
@@ -64,33 +70,52 @@ export class BrowserModel {
     });
   }
 
-  async load(signal: AbortSignal, progress: (percent: number) => void) {
-    if (this.loaded) return;
-    await this.request({ type: "load" }, signal, (event) => {
+  async load(signal: AbortSignal, progress: (percent: number) => void, fallback: () => void) {
+    if (this.device) return this.device;
+    const selected: { device: BrowserDevice } = { device: "wasm" };
+    const receive = (event: ModelEvent) => {
       if (event.type === "progress") progress(event.percent);
-    });
-    this.loaded = true;
+      if (event.type === "device") selected.device = event.device;
+    };
+    try {
+      await this.request({ type: "load", preferGpu: this.preferGpu }, signal, receive);
+    } catch (cause) {
+      signal.throwIfAborted();
+      if (selected.device !== "webgpu") throw cause;
+      this.preferGpu = false;
+      fallback();
+      await this.request({ type: "load", preferGpu: false }, signal, receive);
+    }
+    this.device = selected.device;
+    return this.device;
   }
 
-  async generate(prompts: BrowserPrompt[], signal: AbortSignal, delta: (text: string) => void) {
-    await this.request({ type: "generate", prompts }, signal, (event) => {
-      if (event.type === "delta") delta(event.text);
-    });
+  async generate(prompts: BrowserPrompt[], maxOutputTokens: number, signal: AbortSignal, delta: (text: string) => void) {
+    const device = this.device;
+    try {
+      await this.request({ type: "generate", prompts, maxOutputTokens }, signal, (event) => {
+        if (event.type === "delta") delta(event.text);
+      });
+    } catch (cause) {
+      if (device === "webgpu" && !signal.aborted) this.preferGpu = false;
+      throw cause;
+    }
   }
 
   close() {
     this.worker?.terminate();
     this.worker = null;
-    this.loaded = false;
+    this.device = null;
   }
 }
 
 export async function generateInBrowser(
-  model: BrowserModel, threadId: string, payload: Turn, signal: AbortSignal, emit: (event: StreamEvent) => void,
+  model: BrowserModel, device: BrowserDevice, threadId: string, payload: Turn, signal: AbortSignal,
+  emit: (event: StreamEvent) => void,
 ) {
   signal.throwIfAborted();
   const path = `/conversations/${threadId}/browser`;
-  const turn = await api<BrowserTurn>(path, "POST", payload);
+  const turn = await api<BrowserTurn>(path, "POST", { ...payload, device });
   emit({ type: "start" });
   emit({ type: "route", provider: turn.provider, model: turn.model, fallback: false });
   if (turn.notice) emit({ type: "notice", message: turn.notice });
@@ -99,11 +124,11 @@ export async function generateInBrowser(
   let status: BrowserStatus = "complete";
   let issue: string | undefined;
   try {
-    const timed = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
+    const timed = AbortSignal.any([signal, AbortSignal.timeout(device === "wasm" ? 300_000 : 180_000)]);
     const prompts: BrowserPrompt[] = turn.system
       ? [{ role: "system", content: turn.system }, ...turn.messages]
       : turn.messages;
-    await model.generate(prompts, timed, (chunk) => {
+    await model.generate(prompts, turn.max_output_tokens, timed, (chunk) => {
       const text = chunk.replaceAll("\0", "");
       content += text;
       if (text) emit({ type: "delta", text });

@@ -142,6 +142,10 @@ class GenerateInput(TurnInput):
         return self
 
 
+class BrowserTurnInput(TurnInput):
+    device: Literal["wasm", "webgpu"] = "wasm"
+
+
 class BrowserReplyInput(Input):
     content: str = Field(default="", max_length=40000)
     status: Literal["complete", "stopped", "interrupted"]

@@ -91,10 +91,22 @@ test("streams an Ollama response and keeps the conversation after reload", async
 test("runs Gemma in the browser without a configured provider", async ({ page }) => {
   test.skip(process.env.TEST_BROWSER_AI !== "1", "Set TEST_BROWSER_AI=1 to download and run the browser model.");
   test.setTimeout(420_000);
+  const expectedDevice = process.env.TEST_BROWSER_AI_DEVICE;
+  if (expectedDevice === "wasm") {
+    await page.route("**/ort-wasm-simd-threaded.asyncify.*", (route) => route.abort());
+  }
   await register(page, "Jordan");
   await page.getByRole("button", { name: "Use Browser AI" }).click();
   await page.getByRole("textbox", { name: "Message Relay" }).fill("Reply with just the word hello.");
+  const browserTurn = page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url().endsWith("/browser"), { timeout: 255_000 });
   await page.getByRole("button", { name: "Send message" }).click();
+  const prepared = await browserTurn;
+  expect(prepared.status()).toBe(201);
+  const device = prepared.request().postDataJSON().device;
+  expect(["wasm", "webgpu"]).toContain(device);
+  if (expectedDevice) expect(device).toBe(expectedDevice);
+  expect((await prepared.json()).max_output_tokens).toBe(device === "webgpu" ? 1024 : 512);
 
   const reply = page.getByRole("article", { name: "Assistant response" });
   const regeneration = page.getByRole("button", { name: "Regenerate response" });
@@ -103,6 +115,7 @@ test("runs Gemma in the browser without a configured provider", async ({ page })
   await expect(error).toHaveCount(0);
   await expect(reply.getByText("Gemma 3 270M", { exact: true })).toBeVisible();
   await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+  await expect(page.getByLabel("Model and provider selection")).toContainText(device === "webgpu" ? "GPU" : "CPU");
 
   await page.reload();
   await expect(reply.locator(".markdown-content")).not.toBeEmpty();

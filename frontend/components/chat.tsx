@@ -12,7 +12,7 @@ import {
   api, errorText, generate, upload, type Attachment, type Message, type Project, type Provider,
   type Route, type StreamEvent, type Thread, type ThreadDetail, type Turn, type User,
 } from "@/lib/api";
-import { BrowserModel, generateInBrowser, supportsBrowserAI } from "@/lib/browser-ai";
+import { BrowserModel, generateInBrowser, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
 import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
@@ -84,6 +84,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const browserPreference = `relay-browser-ai-${user.id}`;
   const [browserSelected, setBrowserSelected] = useState(() =>
     typeof window !== "undefined" && window.localStorage.getItem(browserPreference) === "true");
+  const [browserDevice, setBrowserDevice] = useState<BrowserDevice | null>(null);
   const [providerId, setProviderId] = useState("");
   const [modelId, setModelId] = useState("");
   const [editing, setEditing] = useState<Message | null>(null);
@@ -193,10 +194,16 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     let targetId = threadId;
     let accepted = false;
     let requestOpened = false;
+    let device: BrowserDevice | null = null;
     try {
       if (local && controller) {
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(240_000)]);
-        await local.load(signal, (percent) => setNotice(percent < 100 ? `Downloading Gemma… ${percent}%` : "Starting Gemma…"));
+        device = await local.load(
+          signal,
+          (percent) => setNotice(percent < 100 ? `Downloading Gemma… ${percent}%` : "Starting Gemma…"),
+          () => setNotice("GPU acceleration unavailable. Starting Gemma on the CPU…"),
+        );
+        setBrowserDevice(device);
         setNotice("");
         controller.signal.throwIfAborted();
       }
@@ -245,8 +252,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         }
       };
       requestOpened = true;
-      if (local && controller) {
-        await generateInBrowser(local, target, payload, controller.signal, onEvent);
+      if (local && controller && device) {
+        await generateInBrowser(local, device, target, payload, controller.signal, onEvent);
       } else {
         await generate(target, { ...payload, automatic,
           ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
@@ -378,7 +385,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
             <div className="composer-divider" />
             <details className="menu-popover model-popover">
               <summary aria-label="Model and provider selection">{browserSelected ? <Cpu size={17} /> : <GitBranch size={17} />}
-                <span>{browserSelected ? "Browser AI" : automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
+                <span>{browserSelected ? (browserDevice ? `Browser AI · ${browserDevice === "webgpu" ? "GPU" : "CPU"}` : "Browser AI")
+                  : automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
               <div className="popover-content model-menu">
                 <label>Model source<select aria-label="Model source" className="field-input" value={browserSelected ? "browser" : "provider"}
                   disabled={locked} onChange={(event) => selectBrowserModel(event.target.value === "browser")}>
