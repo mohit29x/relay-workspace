@@ -20,6 +20,7 @@ import { RenameForm } from "./forms";
 
 type Props = {
   user: User; threadId: string | null; project?: Project; providers: Provider[]; revision: number;
+  maxUploadMiB: number;
   setThread: (thread: Thread) => void; deleted: () => void; refresh: () => Promise<void>;
   setRunning: (value: boolean) => void; openMenu: () => void; showProviders: () => void; showMemory: () => void;
 };
@@ -66,7 +67,7 @@ function MessageBody({ message, live, onCopy, onEdit, onRegenerate, showDocument
 }
 
 export function Chat({ user, threadId, project, providers, revision, setThread, deleted, refresh, setRunning,
-  openMenu, showProviders, showMemory }: Props) {
+  openMenu, showProviders, showMemory, maxUploadMiB }: Props) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<Pending[]>([]);
@@ -147,8 +148,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   function addFiles(files: FileList | null) {
     if (!files) return;
     const incoming = Array.from(files);
-    if (incoming.some((file) => file.size > 10 * 1024 * 1024)) {
-      setError("Documents must be 10 MiB or smaller.");
+    if (incoming.some((file) => file.size > maxUploadMiB * 1024 * 1024)) {
+      setError(`Documents must be ${maxUploadMiB} MiB or smaller.`);
       return;
     }
     if (pending.length + incoming.length > 8) {

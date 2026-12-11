@@ -50,6 +50,7 @@ export function Workspace() {
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState("");
   const [allowRegistration, setAllowRegistration] = useState(false);
+  const [maxUploadMiB, setMaxUploadMiB] = useState(10);
   const [user, setUser] = useState<User | null>(null);
   const [theme, setThemeValue] = useState<Theme>("dark");
   const [page, setPage] = useState<PanelId>("chat");
@@ -91,8 +92,9 @@ export function Workspace() {
   const initialize = useCallback(async () => {
     setAuthError(""); setAuthReady(false);
     try {
-      const config = await api<{ allow_registration: boolean }>("/auth/config");
+      const config = await api<{ allow_registration: boolean; max_upload_mib?: number }>("/auth/config");
       setAllowRegistration(config.allow_registration);
+      setMaxUploadMiB(config.max_upload_mib ?? 10);
       try { signIn(await api<User>("/auth/me")); }
       catch (cause) { if (!(cause instanceof ApiError && cause.status === 401)) throw cause; }
     } catch (cause) { setAuthError(errorText(cause)); }
@@ -220,7 +222,7 @@ export function Workspace() {
         <Button size="sm" variant="secondary" onClick={() => void refresh()}>Refresh workspace</Button></div>}
       <div className="chat-container" hidden={page !== "chat"}>
         <Chat user={user} threadId={thread?.id || null} project={chatProject} providers={providers}
-          revision={revision} setThread={(item) => { setThread(item); rememberThread(item.id); }}
+          revision={revision} maxUploadMiB={maxUploadMiB} setThread={(item) => { setThread(item); rememberThread(item.id); }}
           deleted={() => { newChat(); void refresh(); }} refresh={updateWorkspace} setRunning={setRunning}
           openMenu={() => setMobile(true)} showProviders={() => navigate("providers")}
           showMemory={() => navigate("memories", chatProject?.id || "all")} />
@@ -236,7 +238,8 @@ export function Workspace() {
             newChat={newChat} openChat={openChat} showMemories={(id) => navigate("memories", id)}
             showDocuments={(id) => navigate("knowledge", id)} />}
           {page === "memories" && <MemoryPanel memories={memories} projects={projects} refresh={updateWorkspace} initialScope={scope} />}
-          {page === "knowledge" && <KnowledgePanel documents={documents} projects={projects} refresh={updateWorkspace} initialScope={scope} />}
+          {page === "knowledge" && <KnowledgePanel documents={documents} projects={projects} refresh={updateWorkspace}
+            initialScope={scope} maxUploadMiB={maxUploadMiB} />}
           {page === "providers" && <ProvidersPanel providers={providers} refresh={updateWorkspace} />}
           {page === "usage" && <UsagePanel providers={providers} />}
           {page === "settings" && <SettingsPanel user={user} update={setUser} theme={theme} setTheme={setTheme} logout={logout} />}

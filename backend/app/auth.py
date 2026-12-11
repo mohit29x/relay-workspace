@@ -64,7 +64,8 @@ async def create_session(conn, request, response, user_id):
 
 @router.get("/config")
 async def auth_config(request: Request):
-    return {"allow_registration": request.app.state.settings.allow_registration}
+    settings = request.app.state.settings
+    return {"allow_registration": settings.allow_registration, "max_upload_mib": settings.max_upload_mib}
 
 
 @router.post("/register", status_code=201)

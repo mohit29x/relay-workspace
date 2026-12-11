@@ -3,6 +3,7 @@ import io
 import json
 import os
 import selectors
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -388,5 +389,29 @@ def test_redis_limiter_shared_by_process_clients():
         finally:
             await first.redis.aclose()
             await second.redis.aclose()
+
+    run(exercise())
+
+
+def test_hosted_limiter_shares_postgresql_counts_without_redis():
+    from app.limits import Limits
+
+    settings = replace(integration_settings(), redis_url=None, use_database_rate_limits=True)
+
+    async def exercise():
+        app = create_app(settings)
+        async with app.router.lifespan_context(app):
+            first = app.state.limits
+            second = Limits(None, pool=app.state.db)
+            key = f"verification:{uuid4()}"
+            results = await asyncio.gather(
+                first.take(key, 2, seconds=300),
+                second.take(key, 2, seconds=300),
+                second.take(key, 2, seconds=300),
+            )
+            assert results.count(True) == 2
+            assert not await first.take(key, 2, seconds=300)
+            async with app.state.db.connection() as conn:
+                await conn.execute("DELETE FROM rate_limit_buckets WHERE name = %s", (f"{key}:300",))
 
     run(exercise())

@@ -142,8 +142,8 @@ export function MemoryPanel({ memories, projects, refresh, initialScope }: {
 
 export const acceptedFiles = ".pdf,.docx,.txt,.md,.markdown,.csv,.py,.js,.ts,.tsx,.jsx,.json,.yaml,.yml,.html,.css,.sql,.sh,.ps1,.go,.rs,.java,.c,.cpp,.h,.cs,.rb,.toml,.xml,.swift,.kt,.vue,.svelte,.ipynb";
 
-export function KnowledgePanel({ documents, projects, refresh, initialScope }: {
-  documents: DocumentInfo[]; projects: Project[]; refresh: () => Promise<void>; initialScope: string;
+export function KnowledgePanel({ documents, projects, refresh, initialScope, maxUploadMiB }: {
+  documents: DocumentInfo[]; projects: Project[]; refresh: () => Promise<void>; initialScope: string; maxUploadMiB: number;
 }) {
   const [scope, setScope] = useState(initialScope);
   const [filter, setFilter] = useState("");
@@ -161,6 +161,10 @@ export function KnowledgePanel({ documents, projects, refresh, initialScope }: {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file) return;
+    if (file.size > maxUploadMiB * 1024 * 1024) {
+      setError(`Documents must be ${maxUploadMiB} MiB or smaller.`);
+      return;
+    }
     setUploading(true); setError("");
     try { await upload(file, uploadScope || null); setShowUpload(false); await refresh(); }
     catch (cause) { setError(errorText(cause)); }
@@ -183,7 +187,7 @@ export function KnowledgePanel({ documents, projects, refresh, initialScope }: {
           onClick={() => deletion.remove({ path: `/documents/${doc.id}`, title: "Delete document?",
             description: `Remove “${doc.filename}” and its indexed excerpts from search.` })}><Trash2 size={16} /></Button>
       </div>)}</div>}
-    {showUpload && <Modal title="Upload document" description="Documents can be up to 10 MiB." close={() => { if (!uploading) setShowUpload(false); }}>
+    {showUpload && <Modal title="Upload document" description={`Documents can be up to ${maxUploadMiB} MiB.`} close={() => { if (!uploading) setShowUpload(false); }}>
       <form className="editor-form" onSubmit={submit}>
         <label>File<Input type="file" accept={acceptedFiles} required onChange={(event) => setFile(event.target.files?.[0] || null)} /></label>
         <label>Scope<select aria-label="Scope" className="field-input" value={uploadScope} onChange={(event) => setUploadScope(event.target.value)}>

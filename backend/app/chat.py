@@ -268,7 +268,9 @@ class Generation:
         monitor = asyncio.create_task(self.stop_signal())
         status, error = "error", None
         try:
-            done, _ = await asyncio.wait({route, monitor}, timeout=480, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                {route, monitor}, timeout=self.state.settings.generation_timeout, return_when=asyncio.FIRST_COMPLETED
+            )
             if route in done:
                 status, error = route.result()
             elif monitor in done:

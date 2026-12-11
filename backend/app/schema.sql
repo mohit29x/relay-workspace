@@ -1,5 +1,12 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+    name text PRIMARY KEY,
+    expires_at bigint NOT NULL,
+    count integer NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rate_limit_expiry ON rate_limit_buckets (expires_at);
+
 CREATE TABLE IF NOT EXISTS users (
     id uuid PRIMARY KEY,
     email text UNIQUE NOT NULL,

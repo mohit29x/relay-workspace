@@ -2,7 +2,7 @@ import type { NextConfig } from 'next';
 
 const config: NextConfig = {
   poweredByHeader: false,
-  output: 'standalone',
+  output: process.env.VERCEL ? undefined : 'standalone',
   devIndicators: false,
   agentRules: false,
   experimental: { agentUpgrade: false },

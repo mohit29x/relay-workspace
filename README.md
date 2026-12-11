@@ -2,6 +2,8 @@
 
 Relay keeps conversations, project instructions, saved memories, and document excerpts in a shared workspace. Connect OpenAI, Anthropic, Google Gemini, or a local Ollama server and choose a model for each turn, or enable automatic routing.
 
+[Open Relay on Vercel](https://relay-workspace-psi.vercel.app)
+
 ## Start with Docker Compose
 
 From the repository root, generate local secrets and build the stack.
@@ -21,6 +23,12 @@ Ollama uses the server address in `OLLAMA_BASE_URL`. If running the backend dire
 The first document upload or memory save downloads the local BGE embedding model if the cache is empty. After the download, embeddings run on the backend and require no AI provider key. PDF indexing requires a text layer. Files are indexed as extracted text and segmented excerpts.
 
 Compose binds the frontend to loopback and keeps the API, PostgreSQL, and Redis on the internal network. To deploy behind HTTPS, set `COOKIE_SECURE=true`, set `WORKSPACE_ORIGINS` to the browser-facing origin, and disable proxy buffering for streaming. Set `ALLOW_REGISTRATION=false` after creating accounts if you want to close public registration. Back up the database and preserve `CREDENTIAL_KEY` to retain access to stored provider keys.
+
+## Deploy on Vercel
+
+Use separate Vercel projects rooted in `backend/` and `frontend/`. In the API project, set `DATABASE_URL` to a PostgreSQL database with pgvector available, generate a dedicated `CREDENTIAL_KEY`, set `COOKIE_SECURE=true`, and set `WORKSPACE_ORIGINS` to the frontend's production URL. Connect Redis through `REDIS_URL` or `KV_URL` to use it for shared rate limits. The hosted API uses PostgreSQL for shared rate limits when Redis is absent.
+
+Set `API_INTERNAL_URL` in the frontend project to the API's production HTTPS URL before building. The Vercel deployment accepts documents up to 4 MiB each. [Vercel function limits](https://vercel.com/docs/functions/limitations#request-body-size)
 
 ## Run without Docker
 

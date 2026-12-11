@@ -19,7 +19,6 @@ PROJECT_PUBLIC = "id, name, description, instructions, preferred_model, created_
 THREAD_PUBLIC = "id, title, project_id, created_at, updated_at"
 MEMORY_PUBLIC = "id, title, content, category, project_id, created_at, updated_at"
 DOCUMENT_PUBLIC = "id, filename, project_id, conversation_id, size_bytes, chunk_count, created_at"
-MAX_UPLOAD = 10 * 1024 * 1024
 TEXT_TYPES = {
     ".txt", ".md", ".markdown", ".csv", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml",
     ".yml", ".html", ".css", ".sql", ".sh", ".ps1", ".go", ".rs", ".java", ".c", ".cpp", ".h",
@@ -279,10 +278,12 @@ async def upload_document(
     extension = PurePosixPath(filename).suffix.lower()
     if not filename or len(filename) > 200 or extension not in TEXT_TYPES | {".pdf", ".docx"}:
         raise HTTPException(415, "Upload a PDF, DOCX, TXT, Markdown, CSV, or supported source file.")
-    data = await file.read(MAX_UPLOAD + 1)
+    limit_mib = state.settings.max_upload_mib
+    max_upload = limit_mib * 1024 * 1024
+    data = await file.read(max_upload + 1)
     await file.close()
-    if len(data) > MAX_UPLOAD:
-        raise HTTPException(413, "Documents must be 10 MiB or smaller.")
+    if len(data) > max_upload:
+        raise HTTPException(413, f"Documents must be {limit_mib} MiB or smaller.")
     try:
         async with state.document_slots:
             text = await asyncio.to_thread(parse_document, data, extension)

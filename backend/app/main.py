@@ -74,7 +74,7 @@ def create_app(settings=None, *, embedder=None, transport=None):
         state.settings = settings
         state.cipher = Fernet(settings.credential_key)
         state.db = make_pool(settings)
-        state.limits = Limits(settings.redis_url)
+        state.limits = Limits(settings.redis_url, pool=state.db if settings.use_database_rate_limits else None)
         state.embedder = embedder or Embedder(settings.embedding_cache)
         state.jobs = set()
         state.document_slots = asyncio.Semaphore(2)
