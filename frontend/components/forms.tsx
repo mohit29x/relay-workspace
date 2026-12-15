@@ -92,10 +92,11 @@ const examples: Record<ProviderKind, string> = {
 };
 const blankModel = (): Model => ({ id: "", context_window: 16384, max_output: 2048, input_price: null, output_price: null });
 
-export function ProviderForm({ provider, discovered, close, saved }:
-  { provider?: Provider; discovered: string[]; close: () => void; saved: () => void }) {
-  const [kind, setKind] = useState<ProviderKind>(provider?.kind || "openai");
-  const [name, setName] = useState(provider?.name || "OpenAI");
+export function ProviderForm({ provider, localOnly, discovered, close, saved }:
+  { provider?: Provider; localOnly: boolean; discovered: string[]; close: () => void; saved: () => void }) {
+  const [kind, setKind] = useState<ProviderKind>(provider?.kind || (localOnly ? "ollama" : "openai"));
+  const [name, setName] = useState(provider?.name || providerNames[kind]);
+  const kinds = localOnly && !provider ? [["ollama", providerNames.ollama]] : Object.entries(providerNames);
   const [models, setModels] = useState<Model[]>(provider?.models || [blankModel()]);
   function changeModel(index: number, patch: Partial<Model>) {
     setModels((old) => old.map((model, i) => i === index ? { ...model, ...patch } : model));
@@ -117,7 +118,7 @@ export function ProviderForm({ provider, discovered, close, saved }:
         const next = event.target.value as ProviderKind;
         if (name === providerNames[kind]) setName(providerNames[next]);
         setKind(next);
-      }}>{Object.entries(providerNames).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+      }}>{kinds.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
       <label>Connection name<Input value={name} required maxLength={100} onChange={(event) => setName(event.target.value)} /></label>
     </div>
     {kind === "ollama" ? <div className="callout"><Cable size={17} /> Uses the Ollama server configured by your workspace administrator.</div> :

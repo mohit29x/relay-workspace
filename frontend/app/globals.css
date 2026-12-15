@@ -313,6 +313,11 @@ button.row-link:hover strong { color: var(--accent); }
 .settings-form { display: grid; gap: 12px; }
 .settings-card { display: grid; gap: 12px; padding: 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
 .settings-card h2 { font-size: 18px; letter-spacing: -.035em; }
+.website-transfer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.website-transfer p { color: var(--muted); font-size: 13px; margin-top: 3px; }
+.website-transfer .row-actions, .context-preview .form-actions { flex-wrap: wrap; }
+.context-preview { margin: 14px 0 7px; }
+.context-preview .section-note { padding: 0; }
 .settings-card .compact-select { width: min(210px, 100%); max-width: none; }
 .settings-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-toggle + .settings-toggle { border-top: 1px solid var(--line); padding-top: 10px; }

@@ -17,7 +17,7 @@ from .auth import current_user
 from .db import many, one
 from .memory import RECENT_TURNS, build_transfer, latest_capacity, learn, summarize, tokens
 from .models import BrowserReplyInput, BrowserTurnInput, GenerateInput
-from .providers import adapter_error, record_failure, record_success
+from .providers import adapter_error, cloud_models_paused, record_failure, record_success
 from .workspace import require_thread
 
 router = APIRouter(prefix="/api/conversations")
@@ -217,6 +217,9 @@ class Generation:
             self.provider, self.model = provider, model
             fallback = index > 0 and self.allow_fallback
             for attempt_number in range(3):
+                if provider["kind"] != "ollama" and await cloud_models_paused(self.state, self.user["id"]):
+                    last_error = "Cloud connections are paused in Local models only mode."
+                    break
                 rate = provider["requests_per_minute"]
                 if rate and not await self.state.limits.take(f"provider-rpm:{provider['id']}", rate):
                     last_error = f"{provider['name']} reached its configured request limit."
@@ -341,10 +344,14 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
     async with state.db.connection() as conn:
         thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data)
         providers = await many(conn, """
-            SELECT * FROM providers WHERE user_id = %s AND enabled ORDER BY priority, created_at
-        """, (user["id"],))
+            SELECT * FROM providers WHERE user_id = %s AND enabled AND (NOT %s OR kind = 'ollama')
+            ORDER BY priority, created_at
+        """, (user["id"], user["local_models_only"]))
         if not providers:
-            raise HTTPException(422, "Connect and enable an AI provider before sending a message.")
+            detail = "Connect Ollama or choose Browser AI." if user["local_models_only"] else (
+                "Connect and enable an AI provider before sending a message."
+            )
+            raise HTTPException(422, detail)
         project = await one(conn, "SELECT preferred_model FROM projects WHERE id = %s", (thread["project_id"],))
         candidates = options(providers, data, project["preferred_model"] if project else "",
                              message["content"], doc_ids)

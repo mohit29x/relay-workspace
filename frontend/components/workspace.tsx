@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { BarChart3, Brain, Cable, Database, Folder, Menu, MessageSquare, Plus, Search, Settings, X } from "lucide-react";
+import { BarChart3, Brain, Cable, Database, Folder, Globe, Menu, MessageSquare, Plus, Search, Settings, X } from "lucide-react";
 import { api, ApiError, displayDate, errorText, type DocumentInfo, type Memory, type Project, type Provider, type Thread, type User } from "@/lib/api";
+import type { TransferKind } from "@/lib/external";
 import { AuthView } from "./auth-view";
 import { Chat } from "./chat";
+import { ContextExport, ContextImport } from "./context-transfer";
 import { KnowledgePanel, MemoryPanel, ProjectsPanel, ProvidersPanel, SettingsPanel, UsagePanel, type Theme } from "./panels";
+import { WebsitesPanel } from "./websites";
 import { Empty, FormError, Mark, Modal, Spinner } from "./shared";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -15,6 +18,7 @@ const sections = [
   { id: "memories", title: "Memories", icon: Brain },
   { id: "knowledge", title: "Knowledge base", icon: Database },
   { id: "providers", title: "AI providers", icon: Cable },
+  { id: "websites", title: "AI websites", icon: Globe },
   { id: "usage", title: "Usage dashboard", icon: BarChart3 },
 ] as const;
 type PanelId = typeof sections[number]["id"] | "settings" | "chat";
@@ -68,6 +72,7 @@ export function Workspace() {
   const [mobile, setMobile] = useState(false);
   const [search, setSearch] = useState(false);
   const [running, setRunning] = useState(false);
+  const [transfer, setTransfer] = useState<{ mode: TransferKind; current?: Thread | null } | null>(null);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const session = useRef<string | null>(null);
 
@@ -175,7 +180,7 @@ export function Workspace() {
     session.current = null;
     setUser(null); setWorkspaceReady(false); setThread(null); setDraftProject(null); setProjectId(null);
     setThreads([]); setProjects([]); setProviders([]); setMemories([]); setDocuments([]);
-    setRunning(false); setSearch(false); setPage("chat"); rememberThread(null);
+    setRunning(false); setSearch(false); setTransfer(null); setPage("chat"); rememberThread(null);
   }
 
   if (!authReady) return <div className="startup"><Mark /><Spinner label="Opening Relay…" /></div>;
@@ -186,6 +191,8 @@ export function Workspace() {
 
   const mainTitle = page === "settings" ? "Settings" : sections.find((section) => section.id === page)?.title;
   const chatProject = projects.find((project) => project.id === (thread?.project_id || draftProject));
+  const transferThreads = thread && !threads.some((item) => item.id === thread.id) ? [thread, ...threads] : threads;
+  const closeTransfer = () => setTransfer(null);
   const updateWorkspace = async () => { await refresh(); };
   return <div className="workspace-shell">
     {mobile && <button type="button" className="sidebar-scrim" aria-label="Close navigation" onClick={() => setMobile(false)} />}
@@ -225,6 +232,7 @@ export function Workspace() {
           revision={revision} maxUploadMiB={maxUploadMiB} setThread={(item) => { setThread(item); rememberThread(item.id); }}
           deleted={() => { newChat(); void refresh(); }} refresh={updateWorkspace} setRunning={setRunning}
           openMenu={() => setMobile(true)} showProviders={() => navigate("providers")}
+          showWebsites={() => navigate("websites")} transferContext={(mode) => setTransfer({ mode, current: thread })}
           showMemory={() => navigate("memories", chatProject?.id || "all")} />
       </div>
       {page !== "chat" && <>
@@ -240,12 +248,19 @@ export function Workspace() {
           {page === "memories" && <MemoryPanel memories={memories} projects={projects} refresh={updateWorkspace} initialScope={scope} />}
           {page === "knowledge" && <KnowledgePanel documents={documents} projects={projects} refresh={updateWorkspace}
             initialScope={scope} maxUploadMiB={maxUploadMiB} />}
-          {page === "providers" && <ProvidersPanel providers={providers} refresh={updateWorkspace} />}
+          {page === "providers" && <ProvidersPanel providers={providers} localOnly={user.local_models_only} refresh={updateWorkspace} />}
+          {page === "websites" && <WebsitesPanel running={running} transfer={(mode) => setTransfer({ mode })} />}
           {page === "usage" && <UsagePanel providers={providers} />}
           {page === "settings" && <SettingsPanel user={user} update={setUser} theme={theme} setTheme={setTheme} logout={logout} />}
         </div>
       </>}
     </main>
     {search && <SearchDialog close={() => setSearch(false)} choose={openChat} />}
+    {transfer?.mode === "export" && <ContextExport threads={transferThreads} projects={projects}
+      current={transfer.current} close={closeTransfer} />}
+    {transfer?.mode === "import" && <ContextImport threads={transferThreads} projects={projects}
+      current={transfer.current} close={closeTransfer} saved={(item) => {
+        closeTransfer(); openChat(item); setRevision((value) => value + 1); void refresh();
+      }} />}
   </div>;
 }

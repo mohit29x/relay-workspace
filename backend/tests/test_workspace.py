@@ -19,7 +19,7 @@ from app.config import Settings
 from app.db import one
 from app.extract import DocumentError
 from app.main import create_app
-from app.memory import Transfer, append_summary, memory_candidate
+from app.memory import EmbeddingError, Transfer, append_summary, memory_candidate
 from app.models import GenerateInput, ModelConfig
 from app.workspace import parse_document, split_text
 
@@ -134,6 +134,133 @@ def integration_settings():
         embedding_cache=os.getenv("EMBEDDING_CACHE", str(BACKEND.parent / ".local" / "embeddings")),
         db_pool_size=int(os.getenv("TEST_DB_POOL_SIZE", "4")),
     )
+
+
+def test_website_bookmarks_and_manual_transfer_without_providers():
+    settings = integration_settings()
+
+    class OfflineEmbedder:
+        async def encode(self, *_args, **_kwargs):
+            raise EmbeddingError("Embeddings are unavailable.")
+
+    def unexpected_request(request):
+        pytest.fail(f"Manual transfers should never contact {request.url.host}.")
+
+    async def exercise():
+        app = create_app(settings, embedder=OfflineEmbedder(), transport=httpx.MockTransport(unexpected_request))
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                await register(owner, "Website owner")
+                await register(other, "Different user")
+                assert response_json(await owner.get("/api/providers")) == []
+                for url in ("javascript:alert(1)", "https://name:password@assistant.example.test"):
+                    assert (await owner.post("/api/ai-websites", json={"name": "Invalid", "url": url})).status_code == 422
+                payload = {"name": "Example AI", "url": "https://assistant.example.test"}
+                site = response_json(await owner.post("/api/ai-websites", json=payload), 201)
+                site_path = f"/api/ai-websites/{site['id']}"
+                assert (await owner.post("/api/ai-websites", json=payload)).status_code == 409
+                assert response_json(await other.get("/api/ai-websites")) == []
+                assert (await other.put(site_path, json=payload)).status_code == 404
+                assert (await other.delete(site_path)).status_code == 404
+                assert response_json(await owner.put(site_path, json={**payload, "name": "Review AI"}))["name"] == "Review AI"
+
+                project = response_json(await owner.post("/api/projects", json={
+                    "name": "Release", "instructions": "Use the release checklist.",
+                }), 201)
+                private = response_json(await owner.post("/api/projects", json={"name": "Private"}), 201)
+                for project_id, title in ((project["id"], "Release notes"), (private["id"], "Private notes"), (None, "Personal notes")):
+                    response_json(await owner.post("/api/memories", json={
+                        "title": title, "content": f"Cedar {title}", "project_id": project_id,
+                    }), 201)
+
+                archive = {"format": "relay-context", "version": 1, "title": "Cedar review", "messages": [
+                    {"role": "user", "content": "Cedar"},
+                    {"role": "assistant", "content": "  The cedar review is ready.\n"},
+                ]}
+                thread = response_json(await owner.post("/api/context/import", json={
+                    "archive": archive, "project_id": project["id"], "source": "Review AI",
+                }), 201)
+                path = f"/api/conversations/{thread['id']}"
+                reply = response_json(await owner.get(path))["messages"][-1]
+                assert reply["content"] == archive["messages"][-1]["content"]
+                assert reply["provider"] == "Imported" and reply["model"] == "Review AI"
+                assert (await other.get(f"{path}/context")).status_code == 404
+                assert (await other.post("/api/context/import", json={
+                    "archive": archive, "conversation_id": thread["id"],
+                })).status_code == 404
+
+                minimal = response_json(await owner.get(f"{path}/context"))
+                assert minimal["memories"] == [] and minimal["notes"] == ""
+                bundle = response_json(await owner.get(f"{path}/context?include_memories=true&include_project=true"))
+                assert "Use the release checklist" in bundle["notes"]
+                assert {memory["title"] for memory in bundle["memories"]} == {"Release notes", "Personal notes"}
+                restored = response_json(await owner.post("/api/context/import", json={"archive": bundle, "restore_memories": True}), 201)
+                assert restored["id"] != thread["id"]
+                restored_detail = response_json(await owner.get(f"/api/conversations/{restored['id']}"))
+                assert restored_detail["messages"][-1]["content"] == reply["content"]
+                assert any(item["title"] == "Release notes" and item["project_id"] is None
+                           for item in response_json(await owner.get("/api/memories")))
+                assert response_json(await owner.get("/api/usage"))["totals"]["requests"] == 0
+
+                browser = response_json(await owner.post(f"{path}/browser", json={
+                    "content": "What should I check before the Cedar launch tomorrow?",
+                }), 201)
+                assert "Release notes" in browser["system"] and "Private notes" not in browser["system"]
+                assert any("cedar review is ready" in item["content"] for item in browser["messages"])
+                append = {"conversation_id": thread["id"], "archive": {
+                    **archive, "messages": [{"role": "assistant", "content": "Manual follow-up."}],
+                }}
+                assert (await owner.post("/api/context/import", json=append)).status_code == 409
+                response_json(await owner.post(f"{path}/stop"))
+                assert response_json(await owner.post("/api/context/import", json=append), 201)["id"] == thread["id"]
+                assert response_json(await owner.get(path))["messages"][-1]["content"] == "Manual follow-up."
+                assert (await owner.delete(site_path)).status_code == 204
+                assert response_json(await owner.get("/api/ai-websites")) == []
+
+    run(exercise())
+
+
+def test_local_only_blocks_cloud_routing_and_checks():
+    calls = []
+
+    def provider(request):
+        calls.append(request.url.path)
+        assert request.url.host == "127.0.0.1", "Local-only mode must not contact cloud providers."
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "local-model"}]})
+        return httpx.Response(200, json={"done": True, "message": {"content": "Local reply."}})
+
+    async def exercise():
+        app = create_app(integration_settings(), transport=httpx.MockTransport(provider))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                user = await register(client, "Local-only user")
+                cloud = response_json(await client.post("/api/providers", json=provider_payload("openai", "cloud-model", 1)), 201)
+                preferences = {key: user[key] for key in ("name", "memory_enabled", "learn_memories", "auto_route", "allow_fallback")}
+                changed = response_json(await client.patch("/api/auth/me", json={**preferences, "local_models_only": True}))
+                assert changed["local_models_only"]
+                assert response_json(await client.patch("/api/auth/me", json=preferences))["local_models_only"]
+                assert (await client.post(f"/api/providers/{cloud['id']}/check")).status_code == 409
+                thread = response_json(await client.post("/api/conversations", json={}), 201)
+                path = f"/api/conversations/{thread['id']}"
+                assert (await client.post(f"{path}/generate", json={"content": "Hello"})).status_code == 422
+                assert response_json(await client.get(path))["messages"] == []
+
+                local = response_json(await client.post("/api/providers", json=provider_payload("ollama", "local-model", 2)), 201)
+                assert response_json(await client.post(f"/api/providers/{local['id']}/check"))["ok"]
+                manual = await client.post(f"{path}/generate", json={
+                    "content": "Hello", "automatic": False, "provider_id": cloud["id"], "model": "cloud-model",
+                })
+                assert manual.status_code == 422
+                automatic = await client.post(f"{path}/generate", json={"content": "Hello"})
+                assert automatic.status_code == 200 and "Local reply." in automatic.text
+                assert calls == ["/api/tags", "/api/chat"]
+
+    run(exercise())
 
 
 def test_context_transfer_isolation_and_usage():

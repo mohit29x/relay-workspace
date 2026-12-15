@@ -127,7 +127,10 @@ async def learn(state, user, thread, message):
     if not candidate:
         return
     title, content, category = candidate
-    embedding, = await state.embedder.encode([content])
+    try:
+        embedding, = await state.embedder.encode([content])
+    except EmbeddingError:
+        embedding = None
     async with state.db.connection() as conn:
         # Resending locks the conversation before replacing its message and memory.
         await conn.execute("SELECT id FROM conversations WHERE id = %s FOR UPDATE", (thread["id"],))
@@ -157,18 +160,26 @@ def memory_query(query, recent):
 
 async def lookup_memories(conn, user_id, project_id, query, embedding):
     return await many(conn, """
-        WITH needle AS (SELECT %s::vector AS embedding, plainto_tsquery('simple', %s) AS terms),
+        WITH needle AS (
+            SELECT %s::vector AS embedding, plainto_tsquery('simple', %s) AS terms,
+                coalesce((
+                    SELECT string_agg(quote_literal(term), ' | ')::tsquery
+                    FROM unnest(tsvector_to_array(to_tsvector('english', %s))) AS lexemes(term)
+                ), ''::tsquery) AS fallback_terms
+        ),
         ranked AS (
             SELECT m.id, m.title, m.content, m.category, m.project_id,
                 coalesce(1 - (m.embedding <=> needle.embedding), 0) AS similarity,
-                ts_rank_cd(to_tsvector('simple', m.title || ' ' || m.content), needle.terms) AS lexical
+                CASE WHEN m.embedding IS NULL OR needle.embedding IS NULL THEN
+                    ts_rank(to_tsvector('english', m.title || ' ' || m.content), needle.fallback_terms)
+                ELSE ts_rank_cd(to_tsvector('simple', m.title || ' ' || m.content), needle.terms) END AS lexical
             FROM memories m CROSS JOIN needle
             WHERE m.user_id = %s AND (m.project_id IS NULL OR m.project_id = %s)
         )
         SELECT * FROM ranked WHERE similarity > 0.52 OR lexical > 0
         ORDER BY (similarity + least(lexical, 0.4) + CASE WHEN project_id IS NULL THEN 0 ELSE 0.06 END) DESC
         LIMIT 8
-    """, (embedding, query, user_id, project_id))
+    """, (embedding, query, query, user_id, project_id))
 
 
 async def lookup_documents(conn, user_id, thread, doc_ids, query, embedding):
@@ -291,17 +302,20 @@ async def build_transfer(state, user, thread, recent, doc_ids):
             SELECT id FROM documents WHERE user_id = %s AND project_id IS NOT DISTINCT FROM %s::uuid
                 AND (conversation_id IS NULL OR conversation_id = %s) LIMIT 1
         """, (user["id"], thread["project_id"], thread["id"]))
-        has_memories = user["memory_enabled"] and await one(conn, """
-            SELECT id FROM memories WHERE user_id = %s AND (project_id IS NULL OR project_id = %s) LIMIT 1
-        """, (user["id"], thread["project_id"]))
+        memory_scope = await one(conn, """
+            SELECT count(*) > 0 AS saved, coalesce(bool_or(embedding IS NOT NULL), false) AS indexed
+            FROM memories WHERE user_id = %s AND (project_id IS NULL OR project_id = %s)
+        """, (user["id"], thread["project_id"])) if user["memory_enabled"] else {"saved": False, "indexed": False}
     memories, documents, warning = [], [], None
-    if has_documents or has_memories:
+    embedding = None
+    if has_documents or memory_scope["indexed"]:
         try:
             embedding, = await state.embedder.encode([query], query=True)
         except EmbeddingError as exc:
-            embedding, warning = None, str(exc)
+            warning = str(exc)
+    if has_documents or memory_scope["saved"]:
         async with state.db.connection() as conn:
-            if has_memories:
+            if memory_scope["saved"]:
                 memories = await lookup_memories(conn, user["id"], thread["project_id"], query, embedding)
             if has_documents:
                 documents = await lookup_documents(conn, user["id"], thread, doc_ids, query, embedding)

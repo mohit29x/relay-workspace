@@ -54,7 +54,9 @@ export function statusLabel(provider: Provider) {
   return { available: "Available", unavailable: "Unavailable", unchecked: "Unverified", rate_limited: "Rate limited" }[provider.availability];
 }
 
-export function ProvidersPanel({ providers, refresh }: { providers: Provider[]; refresh: () => Promise<void> }) {
+export function ProvidersPanel({ providers, localOnly, refresh }: {
+  providers: Provider[]; localOnly: boolean; refresh: () => Promise<void>;
+}) {
   const [edit, setEdit] = useState<Provider | "new" | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, ProviderCheck>>({});
@@ -73,15 +75,19 @@ export function ProvidersPanel({ providers, refresh }: { providers: Provider[]; 
   return <Panel title="AI providers" description="Manage connections, model availability, and routing priority." action={add}>
     <FormError value={error} />
     {providers.length === 0 ? <Empty icon={<Cable />} title="Connect your first provider"
-      text="Add OpenAI, Anthropic, Google Gemini, or an Ollama server to start chatting." action={add} /> :
+      text={localOnly ? "Connect an Ollama server to run local models." : "Add OpenAI, Anthropic, Google Gemini, or an Ollama server to start chatting."}
+      action={add} /> :
       <div className="entity-grid">{providers.map((provider) => {
+        const paused = localOnly && provider.kind !== "ollama";
         const result = results[provider.id];
         const availableModels = result?.ok ? provider.models.filter((model) =>
           !result.models.includes(model.id.replace(/^models\//, ""))).length : 0;
         return <article key={provider.id} className="entity-card">
           <div className="entity-head">
             <span className={`entity-icon provider-${provider.kind}`}><Cable size={19} /></span>
-            <span className={`status-pill status-${provider.enabled ? provider.availability : "disabled"}`}>{statusLabel(provider)}</span>
+            <span className={`status-pill status-${!paused && provider.enabled ? provider.availability : "disabled"}`}>
+              {paused ? "Paused by local-only mode" : statusLabel(provider)}
+            </span>
           </div>
           <div><h2>{provider.name}</h2><p>{providerNames[provider.kind]} · Priority {provider.priority}</p></div>
           <div className="tag-list">{provider.models.map((model) => <span className="tag" key={model.id}>{model.id}</span>)}</div>
@@ -90,7 +96,7 @@ export function ProvidersPanel({ providers, refresh }: { providers: Provider[]; 
             {availableModels > 0 && ` ${availableModels} configured models were absent from the provider’s list.`}
           </p>}
           <footer className="entity-actions">
-            <Button variant="secondary" size="sm" onClick={() => check(provider)} disabled={checking !== null}>
+            <Button variant="secondary" size="sm" onClick={() => check(provider)} disabled={paused || checking !== null}>
               <Activity size={14} />{checking === provider.id ? "Checking…" : "Check connection"}
             </Button>
             <Button size="icon" variant="ghost" title="Edit provider" aria-label={`Edit ${provider.name}`} onClick={() => setEdit(provider)}><Edit3 size={16} /></Button>
@@ -100,7 +106,8 @@ export function ProvidersPanel({ providers, refresh }: { providers: Provider[]; 
           </footer>
         </article>;
       })}</div>}
-    {edit && <ProviderForm provider={edit === "new" ? undefined : edit} discovered={edit === "new" ? [] : results[edit.id]?.models || []}
+    {edit && <ProviderForm localOnly={localOnly} provider={edit === "new" ? undefined : edit}
+      discovered={edit === "new" ? [] : results[edit.id]?.models || []}
       close={() => setEdit(null)} saved={() => { setEdit(null); void refresh(); }} />}
     {deletion.dialog}
   </Panel>;
@@ -336,7 +343,8 @@ export function SettingsPanel({ user, update, theme, setTheme, logout }: {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
     const draft: Preferences = { name: String(fields.get("name")), memory_enabled: fields.has("memory_enabled"),
-      learn_memories: fields.has("learn_memories"), auto_route: fields.has("auto_route"), allow_fallback: fields.has("allow_fallback") };
+      learn_memories: fields.has("learn_memories"), auto_route: fields.has("auto_route"),
+      allow_fallback: fields.has("allow_fallback"), local_models_only: fields.has("local_models_only") };
     setBusy(true); setError(""); setSaved(false);
     try { update(await api<User>("/auth/me", "PATCH", draft)); setSaved(true); }
     catch (cause) { setError(errorText(cause)); }
@@ -347,6 +355,7 @@ export function SettingsPanel({ user, update, theme, setTheme, logout }: {
     ["learn_memories", "Save explicit memories from chat", "Save messages beginning with phrases such as “Remember that” or “I prefer”."],
     ["auto_route", "Enable automatic routing by default", "Start new chats with automatic provider selection."],
     ["allow_fallback", "Allow automatic fallback", "Try another eligible connection when an automatic request fails before streaming text."],
+    ["local_models_only", "Local models only", "Use Browser AI and Ollama for chat, and pause cloud provider connections."],
   ] as const;
   return <Panel title="Settings" description="Manage your profile, memory, routing, and appearance.">
     <form className="settings-form" onSubmit={save} onChange={() => setSaved(false)}>

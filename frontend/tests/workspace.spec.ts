@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 
 async function register(page: Page, name: string) {
@@ -60,9 +61,13 @@ test("streams an Ollama response and keeps the conversation after reload", async
   const model = process.env.TEST_OLLAMA_MODEL;
   test.skip(!model, "Set TEST_OLLAMA_MODEL to a model installed on the running workspace’s Ollama server.");
   await register(page, "Avery");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("checkbox", { name: /Local models only/ }).check();
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect(page.getByText("Settings saved")).toBeVisible();
   await page.getByRole("button", { name: "AI providers", exact: true }).click();
   await page.getByRole("button", { name: "Connect provider" }).first().click();
-  await page.getByLabel("Provider", { exact: true }).selectOption("ollama");
+  await expect(page.getByLabel("Provider", { exact: true })).toHaveValue("ollama");
   await page.getByLabel("Model ID", { exact: true }).fill(model!);
   await page.getByLabel("Context window", { exact: true }).fill("4096");
   await page.getByLabel("Max output tokens", { exact: true }).fill("128");
@@ -86,6 +91,67 @@ test("streams an Ollama response and keeps the conversation after reload", async
   await page.getByRole("button", { name: "Usage dashboard" }).click();
   await expect(page.getByRole("heading", { name: "Usage by model" })).toBeVisible();
   await expect(page.getByRole("cell", { name: new RegExp(model!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) }).first()).toBeVisible();
+});
+
+test("opens saved websites and transfers context without a connected provider", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await context.route("https://assistant.example.test/**", (route) => route.fulfill({ body: "<h1>Example AI</h1>" }));
+  await register(page, "Sam");
+  await page.getByRole("button", { name: "AI websites", exact: true }).click();
+  await page.getByRole("button", { name: "Add website" }).click();
+  await page.getByLabel("Website name", { exact: true }).fill("Example AI");
+  await page.getByLabel("Website URL").fill("https://assistant.example.test/");
+  await page.getByRole("button", { name: "Save website" }).click();
+  const launch = page.getByRole("link", { name: "Open Example AI" });
+  await expect(launch).toHaveAttribute("rel", "noopener noreferrer");
+  const opened = context.waitForEvent("page");
+  await launch.click();
+  const popup = await opened;
+  await expect(popup.getByRole("heading", { name: "Example AI" })).toBeVisible();
+  await popup.close();
+
+  await page.getByRole("button", { name: "Import context" }).click();
+  const importer = page.getByRole("dialog", { name: "Import context" });
+  await importer.getByLabel("Conversation title").fill("Release review");
+  await importer.getByLabel("Website name").fill("Example AI");
+  await importer.getByLabel("Your prompt").fill("Summarize the release.");
+  await importer.getByLabel("Website reply").fill("The release is ready for review.");
+  await importer.getByRole("button", { name: "Import context" }).click();
+  await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("The release is ready for review.");
+  const options = page.getByLabel("Conversation options");
+  await options.click();
+  await page.getByRole("button", { name: "Export context" }).click();
+  const exporter = page.getByRole("dialog", { name: "Export context" });
+  await exporter.getByRole("button", { name: "Preview context" }).click();
+  await expect(exporter.getByLabel("Context preview")).toHaveValue(/Summarize the release\.[\s\S]*The release is ready for review\./);
+  await exporter.getByRole("button", { name: "Copy context" }).click();
+  await expect(exporter.getByRole("status")).toHaveText("Context copied.");
+  const download = page.waitForEvent("download");
+  await exporter.getByRole("button", { name: "Download JSON" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("relay-context.json");
+  const contents = await readFile(await file.path());
+  await exporter.getByRole("button", { name: "Close dialog" }).click();
+
+  await options.click();
+  await page.getByRole("button", { name: "Import into chat" }).click();
+  await importer.getByLabel("Website reply").fill("The follow-up is saved in the same chat.");
+  await importer.getByRole("button", { name: "Import context" }).click();
+  await expect(page.getByRole("article", { name: "Assistant response" }).last()).toContainText("The follow-up");
+  await page.reload();
+  await expect(page.getByRole("article", { name: "Assistant response" })).toHaveCount(2);
+
+  await page.getByRole("button", { name: "AI websites", exact: true }).click();
+  await expect(launch).toBeVisible();
+  await page.getByRole("button", { name: "Import context" }).click();
+  await importer.getByLabel("Import format").selectOption("archive");
+  await importer.getByLabel("Relay archive file").setInputFiles({
+    name: "relay-context.json", mimeType: "application/json", buffer: contents,
+  });
+  await expect(importer.getByLabel("Relay context JSON")).toHaveValue(/relay-context/);
+  await importer.getByRole("button", { name: "Import context" }).click();
+  await expect(page.getByRole("article", { name: "Assistant response" })).toHaveCount(1);
+  await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("The release is ready for review.");
 });
 
 test("runs Gemma in the browser without a configured provider", async ({ page }) => {

@@ -1,6 +1,6 @@
 export type User = {
   id: string; name: string; email: string; memory_enabled: boolean; learn_memories: boolean;
-  allow_fallback: boolean; auto_route: boolean;
+  allow_fallback: boolean; auto_route: boolean; local_models_only: boolean;
 };
 export type Preferences = Omit<User, "id" | "email">;
 export type ProjectInput = { name: string; description: string; instructions: string; preferred_model: string };

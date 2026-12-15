@@ -162,8 +162,8 @@ async def memory_embedding(request, user, data):
         raise HTTPException(429, "Try saving memory again in a minute.")
     try:
         embedding, = await state.embedder.encode([f"{data.title}\n{data.content}"])
-    except EmbeddingError as exc:
-        raise HTTPException(503, str(exc)) from exc
+    except EmbeddingError:
+        return None
     return embedding
 
 

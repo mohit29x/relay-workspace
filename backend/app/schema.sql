@@ -16,8 +16,10 @@ CREATE TABLE IF NOT EXISTS users (
     learn_memories boolean NOT NULL DEFAULT true,
     auto_route boolean NOT NULL DEFAULT true,
     allow_fallback boolean NOT NULL DEFAULT true,
+    local_models_only boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS local_models_only boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash text PRIMARY KEY,
@@ -98,6 +100,14 @@ CREATE TABLE IF NOT EXISTS providers (
 );
 CREATE INDEX IF NOT EXISTS providers_user ON providers(user_id, priority);
 
+CREATE TABLE IF NOT EXISTS ai_websites (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    url text NOT NULL,
+    UNIQUE (user_id, url)
+);
+
 CREATE TABLE IF NOT EXISTS memories (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -106,12 +116,21 @@ CREATE TABLE IF NOT EXISTS memories (
     title text NOT NULL,
     content text NOT NULL,
     category text NOT NULL CHECK (category IN ('preference', 'fact', 'instruction', 'decision')),
-    embedding vector(384) NOT NULL,
+    embedding vector(384),
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
     FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id) ON DELETE CASCADE,
     UNIQUE (source_message_id)
 );
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'memories'::regclass AND attname = 'embedding' AND attnotnull
+    ) THEN
+        ALTER TABLE memories ALTER COLUMN embedding DROP NOT NULL;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS memories_scope ON memories(user_id, project_id);
 
 CREATE TABLE IF NOT EXISTS documents (

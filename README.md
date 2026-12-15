@@ -4,6 +4,12 @@ Relay keeps conversations, project instructions, saved memories, and document ex
 
 [Open Relay on Vercel](https://relay-workspace-psi.vercel.app)
 
+## Use Relay without a cloud AI API
+
+Enable **Settings → Local models only** to use Browser AI and Ollama for generation and pause cloud connections. For Ollama, choose **AI providers → Connect provider → Ollama** and enter an installed model ID. Run the Ollama service with `OLLAMA_NO_CLOUD=1` to limit its own model execution to local models.
+
+In **AI websites**, save and open preferred sites in separate tabs. **Export context** lets you review and copy conversation text, optionally including scoped memories and project instructions. Use **Import context** to paste a website reply into a new or existing chat, or restore a Relay JSON archive. You control what you paste and submit on each website.
+
 ## Start with Docker Compose
 
 From the repository root, generate local secrets and build the stack.
@@ -14,7 +20,7 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Open [Relay](http://127.0.0.1:3000), create an account, then go to **AI providers → Connect provider**. Add an official API key and a text generation model ID from your provider account. Save the connection and use **Check connection**. The model IDs returned by a successful check are available in the provider editor. Set the model's context window and output limit, and optionally enter current input and output prices in USD per million tokens.
+Open [Relay](http://127.0.0.1:3000) and create a workspace account. For an optional cloud connection, go to **AI providers → Connect provider** and enter a provider key and model ID. Use **Check connection** to verify access and discover model IDs. Set the model's context window and output limit, and optionally enter its current input and output prices in USD per million tokens.
 
 Provider account and API setup guides are available from [OpenAI](https://developers.openai.com/api/docs/quickstart), [Anthropic](https://platform.claude.com/docs/en/get-started), and [Google Gemini](https://ai.google.dev/gemini-api/docs/api-key).
 

@@ -15,7 +15,7 @@ from .models import Login, Preferences, Register
 router = APIRouter(prefix="/api/auth")
 COOKIE = "relay_session"
 SESSION_AGE = 60 * 60 * 24 * 14
-PUBLIC = "id, email, name, memory_enabled, learn_memories, auto_route, allow_fallback"
+PUBLIC = "id, email, name, memory_enabled, learn_memories, auto_route, allow_fallback, local_models_only"
 hasher = PasswordHasher()
 DUMMY_HASH = hasher.hash(secrets.token_urlsafe(32))
 
@@ -130,6 +130,7 @@ async def update_me(data: Preferences, request: Request, user=Depends(current_us
     async with request.app.state.db.connection() as conn:
         return await one(conn, f"""
             UPDATE users SET name = %s, memory_enabled = %s, learn_memories = %s,
-                auto_route = %s, allow_fallback = %s WHERE id = %s RETURNING {PUBLIC}
+                auto_route = %s, allow_fallback = %s, local_models_only = coalesce(%s, local_models_only)
+                WHERE id = %s RETURNING {PUBLIC}
         """, (data.name, data.memory_enabled, data.learn_memories,
-              data.auto_route, data.allow_fallback, user["id"]))
+              data.auto_route, data.allow_fallback, data.local_models_only, user["id"]))

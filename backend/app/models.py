@@ -48,6 +48,7 @@ class Preferences(Input):
     learn_memories: bool
     auto_route: bool
     allow_fallback: bool
+    local_models_only: bool | None = None
 
 
 class ProjectInput(Input):
@@ -104,10 +105,13 @@ class ProviderInput(Input):
         return value
 
 
-class MemoryInput(Input):
+class MemoryContent(Input):
     title: Name
     content: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
     category: Literal["preference", "fact", "instruction", "decision"] = "fact"
+
+
+class MemoryInput(MemoryContent):
     project_id: UUID | None = None
 
 

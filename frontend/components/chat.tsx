@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, CircleHelp, Code2, Copy, Edit3, FileText,
-  Cpu, GitBranch, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, X,
+  Cpu, Download, GitBranch, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, Upload, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -13,6 +13,7 @@ import {
   type Route, type StreamEvent, type Thread, type ThreadDetail, type Turn, type User,
 } from "@/lib/api";
 import { BrowserModel, generateInBrowser, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
+import type { TransferKind } from "@/lib/external";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
 import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
@@ -24,6 +25,7 @@ type Props = {
   maxUploadMiB: number;
   setThread: (thread: Thread) => void; deleted: () => void; refresh: () => Promise<void>;
   setRunning: (value: boolean) => void; openMenu: () => void; showProviders: () => void; showMemory: () => void;
+  showWebsites: () => void; transferContext: (mode: TransferKind) => void;
 };
 type Pending = { file: File; uploaded?: Attachment };
 const prompts = [
@@ -68,7 +70,7 @@ function MessageBody({ message, live, onCopy, onEdit, onRegenerate, showDocument
 }
 
 export function Chat({ user, threadId, project, providers, revision, setThread, deleted, refresh, setRunning,
-  openMenu, showProviders, showMemory, maxUploadMiB }: Props) {
+  openMenu, showProviders, showMemory, showWebsites, transferContext, maxUploadMiB }: Props) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<Pending[]>([]);
@@ -104,7 +106,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const browserAbort = useRef<AbortController | null>(null);
   const skipThread = useRef<string | null>(null);
   const nearBottom = useRef(true);
-  const activeProviders = providers.filter((provider) => provider.enabled);
+  const activeProviders = providers.filter((provider) => provider.enabled && (!user.local_models_only || provider.kind === "ollama"));
   const selected = activeProviders.find((provider) => provider.id === providerId) || activeProviders[0];
   const selectedModel = selected?.models.find((model) => model.id === modelId) || selected?.models[0];
   const canSend = browserSelected ? supportsBrowserAI() : Boolean(automatic ? activeProviders.length : selectedModel);
@@ -321,6 +323,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         <summary aria-label="Conversation options"><MoreHorizontal size={21} /></summary>
         <div className="popover-content align-right">
           <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setSummaryOpen(true); }}><Brain size={15} />Conversation summary</button>
+          <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); transferContext("export"); }}><Download size={15} />Export context</button>
+          <button type="button" disabled={locked} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); transferContext("import"); }}><Upload size={15} />Import into chat</button>
           <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setRenaming(true); }}><Edit3 size={15} />Rename conversation</button>
           <button type="button" disabled={locked} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setDeleting(true); }}><Trash2 size={15} />Delete conversation</button>
         </div>
@@ -350,7 +354,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         </div> : <div className="message-list">
           {messages.map((message, index) => <MessageBody key={message.id} message={message} busy={locked} last={index === messages.length - 1}
             onCopy={copy} showDocument={setPreview} onEdit={message.role === "user" ? () => setEditing(message) : undefined}
-            onRegenerate={() => void run("regenerate", undefined, message.id)} />)}
+            onRegenerate={message.role === "user" || messages[index - 1]?.role === "user"
+              ? () => void run("regenerate", undefined, message.id) : undefined} />)}
           {live && <MessageBody message={{ id: "live", role: "assistant", content: live, status: "complete",
             provider: route?.provider, model: route?.model, sources: [], attachments: [] }} live busy last={false} onCopy={copy} showDocument={setPreview} />}
           {locked && !live && <Spinner label={started || remote ? "Waiting for the model…" : "Preparing your message…"} />}
@@ -364,7 +369,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         {notice && <div className="route-note" role="status"><GitBranch size={15} />{notice}</div>}
         {!activeProviders.length && !browserSelected && <div className="provider-hint"><CircleHelp size={15} />
           <button type="button" onClick={() => selectBrowserModel(true)}>Use Browser AI <ArrowRight size={14} /></button>
-          or <button type="button" onClick={showProviders}>connect a provider</button></div>}
+          <button type="button" onClick={showProviders}>Connect a model</button>
+          <button type="button" onClick={showWebsites}>Open AI websites</button></div>}
         {browserSelected && !busy && !messages.length && <div className="provider-hint"><Cpu size={15} />
           {canSend ? "First use downloads about 325 MB." : "Browser AI is unavailable in this browser."}</div>}
         <form className="composer" onSubmit={(event: FormEvent) => { event.preventDefault(); if (draft.trim() || pending.length) void run("send", draft.trim()); }}>

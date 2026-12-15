@@ -108,6 +108,12 @@ def adapter_error(exc):
     return ProviderError("The provider could not be reached or returned an invalid response.", retryable=True)
 
 
+async def cloud_models_paused(state, user_id):
+    async with state.db.connection() as conn:
+        user = await one(conn, "SELECT local_models_only FROM users WHERE id = %s", (user_id,))
+    return not user or user["local_models_only"]
+
+
 @router.post("/{provider_id}/check")
 async def check_provider(provider_id: UUID, request: Request, user=Depends(current_user)):
     state = request.app.state
@@ -116,6 +122,8 @@ async def check_provider(provider_id: UUID, request: Request, user=Depends(curre
                              (user["id"], provider_id))
     if not provider:
         raise HTTPException(404, "Provider connection not found.")
+    if provider["kind"] != "ollama" and await cloud_models_paused(state, user["id"]):
+        raise HTTPException(409, "Cloud connections are paused in Local models only mode.")
     if not await state.limits.take(f"provider-check:{user['id']}", 15):
         raise HTTPException(429, "Try checking connections again in a minute.")
     try:
