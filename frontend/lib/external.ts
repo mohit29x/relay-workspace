@@ -2,7 +2,7 @@ import type { MemoryInput, Message } from "./api";
 
 export type WebsiteInput = { name: string; url: string };
 export type Website = WebsiteInput & { id: string };
-export type TransferKind = "export" | "import";
+export type TransferKind = "export" | "import" | "handoff";
 
 export type ContextArchive = {
   format: "relay-context";

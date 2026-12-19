@@ -136,6 +136,139 @@ def integration_settings():
     )
 
 
+def test_branch_copies_prefix_and_attachments_with_owner_checks():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                await register(owner, "Branch owner")
+                await register(other, "Other branch owner")
+                thread = response_json(await owner.post("/api/conversations", json={"title": "Minutes"}), 201)
+                path = f"/api/conversations/{thread['id']}"
+                document = response_json(await owner.post("/api/documents", data={"conversation_id": thread["id"]},
+                    files={"file": ("minutes.txt", "Cedar launch was approved.", "text/plain")}), 201)
+                generation = response_json(await owner.post(f"{path}/browser", json={
+                    "content": "Cedar launch", "document_ids": [document["id"]],
+                }), 201)
+                user_message = response_json(await owner.get(path))["messages"][0]
+                assert (await owner.post(f"{path}/branches", json={"message_id": user_message["id"]})).status_code == 409
+                reply = response_json(await owner.put(f"{path}/browser/{generation['generation_id']}", json={
+                    "content": "Approved [D1].", "status": "complete",
+                }))["message"]
+                response_json(await owner.post("/api/context/import", json={
+                    "conversation_id": thread["id"], "archive": {"format": "relay-context", "version": 1,
+                        "title": "Follow-up", "messages": [{"role": "user", "content": "Later message"}]},
+                }), 201)
+                data = {"message_id": reply["id"]}
+                assert (await other.post(f"{path}/branches", json=data)).status_code == 404
+                assert (await owner.post(f"{path}/branches", json=data,
+                    headers={"Origin": "https://other.example.test"})).status_code == 403
+                branch = response_json(await owner.post(f"{path}/branches", json=data), 201)
+                assert branch["parent_id"] == thread["id"]
+                branch_path = f"/api/conversations/{branch['id']}"
+                messages = response_json(await owner.get(branch_path))["messages"]
+                assert [message["content"] for message in messages] == ["Cedar launch", "Approved [D1]."]
+                copied_id = messages[0]["attachments"][0]["id"]
+                assert copied_id != document["id"] and messages[1]["sources"][0]["document_id"] == copied_id
+                assert (await other.get(f"/api/documents/{copied_id}")).status_code == 404
+                assert response_json(await owner.get(path))["messages"][-1]["content"] == "Later message"
+                assert (await owner.delete(path)).status_code == 204
+                assert response_json(await owner.get(branch_path))["conversation"]["parent_id"] is None
+                assert response_json(await owner.get(f"/api/documents/{copied_id}"))["chunk_count"] == 1
+
+    run(exercise())
+
+
+def test_branch_preserves_summary_through_the_selected_message():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                await register(client, "Summary branch")
+                thread = response_json(await client.post("/api/context/import", json={
+                    "archive": {"format": "relay-context", "version": 1, "title": "Imported timeline",
+                        "notes": "Reference from the archive.",
+                        "messages": [{"role": "user", "content": f"Timeline entry {index}"} for index in range(16)]},
+                }), 201)
+                path = f"/api/conversations/{thread['id']}"
+                original = response_json(await client.get(path))
+                assert "Reference from the archive." in original["summary"]
+                assert "Timeline entry 3" in original["summary"]
+                latest = response_json(await client.post(f"{path}/branches", json={
+                    "message_id": original["messages"][-1]["id"],
+                }), 201)
+                copy = response_json(await client.get(f"/api/conversations/{latest['id']}"))
+                assert copy["summary"] == original["summary"]
+                early = response_json(await client.post(f"{path}/branches", json={
+                    "message_id": original["messages"][0]["id"],
+                }), 201)
+                earlier = response_json(await client.get(f"/api/conversations/{early['id']}"))
+                assert "Timeline entry 3" not in earlier["summary"]
+
+    run(exercise())
+
+
+def test_history_date_filters_use_the_requested_timezone():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                await register(client, "Date search")
+                thread = response_json(await client.post("/api/conversations", json={"title": "After local midnight"}), 201)
+                async with app.state.db.connection() as conn:
+                    await conn.execute("UPDATE conversations SET updated_at = %s::timestamptz WHERE id = %s",
+                                       ("2026-12-19T20:30:00Z", thread["id"]))
+                params = {"updated_from": "2026-12-20", "updated_through": "2026-12-20"}
+                assert response_json(await client.get("/api/conversations", params=params)) == []
+                result = response_json(await client.get("/api/conversations", params={**params, "timezone": "Asia/Kolkata"}))
+                assert [item["id"] for item in result] == [thread["id"]]
+                invalid = await client.get("/api/conversations", params={**params, "timezone": "Missing/Zone"})
+                assert invalid.status_code == 422
+
+    run(exercise())
+
+
+def test_template_and_search_security():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                payload = {"title": "Review", "content": "Review {goal}"}
+                assert (await owner.get("/api/prompt-templates")).status_code == 401
+                await register(owner, "Template owner")
+                await register(other, "Other template owner")
+                denied = await owner.post("/api/prompt-templates", json=payload, headers={"Origin": "https://other.example.test"})
+                assert denied.status_code == 403 and denied.headers["cache-control"] == "no-store"
+                assert (await owner.post("/api/prompt-templates", content="d" * (257 * 1024),
+                    headers={"Content-Type": "multipart/form-data; boundary=form"})).status_code == 413
+                template = response_json(await owner.post("/api/prompt-templates", json=payload), 201)
+                path = f"/api/prompt-templates/{template['id']}"
+                assert response_json(await other.get("/api/prompt-templates")) == []
+                assert (await other.put(path, json=payload)).status_code == 404
+                assert (await other.delete(path)).status_code == 404
+                created = response_json(await owner.post("/api/context/import", json={
+                    "source": "Example AI", "archive": {"format": "relay-context", "version": 1, "title": "Search test",
+                        "messages": [{"role": "assistant", "content": "A private search needle."}]},
+                }), 201)
+                params = {"q": "needle", "website": "Example AI"}
+                result = response_json(await owner.get("/api/conversations", params=params))
+                assert [(item["id"], item["snippet"]) for item in result] == [(created["id"], "A private search needle.")]
+                assert response_json(await other.get("/api/conversations", params=params)) == []
+                assert (await owner.get("/api/conversations", params={
+                    "updated_from": "2002-01-01", "updated_through": "2001-01-01",
+                })).status_code == 422
+
+    run(exercise())
+
+
 def test_website_bookmarks_and_manual_transfer_without_providers():
     settings = integration_settings()
 

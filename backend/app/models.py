@@ -67,6 +67,15 @@ class Rename(Input):
     title: Name
 
 
+class BranchInput(Input):
+    message_id: UUID
+
+
+class PromptTemplateInput(Input):
+    title: Name
+    content: str = Field(min_length=1, max_length=6000)
+
+
 class ModelConfig(Input):
     id: ModelID
     context_window: int = Field(default=16384, ge=4096, le=2_000_000)

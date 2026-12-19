@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ArrowDown, ArrowRight, ArrowUp, BookOpen, Brain, ChevronDown, CircleHelp, Code2, Copy, Edit3, FileText,
-  Cpu, Download, GitBranch, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, Upload, X,
+  Cpu, Download, GitBranch, Globe, Menu, MessageSquare, MoreHorizontal, Paperclip, RotateCcw, Square, Trash2, Upload, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -19,6 +19,7 @@ import { Textarea } from "./ui/input";
 import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
 import { acceptedFiles, DocumentPreview } from "./panels";
 import { RenameForm } from "./forms";
+import { PromptTemplates } from "./prompt-templates";
 
 type Props = {
   user: User; threadId: string | null; project?: Project; providers: Provider[]; revision: number;
@@ -26,6 +27,7 @@ type Props = {
   setThread: (thread: Thread) => void; deleted: () => void; refresh: () => Promise<void>;
   setRunning: (value: boolean) => void; openMenu: () => void; showProviders: () => void; showMemory: () => void;
   showWebsites: () => void; transferContext: (mode: TransferKind) => void;
+  openConversation: (id: string) => void;
 };
 type Pending = { file: File; uploaded?: Attachment };
 const prompts = [
@@ -35,9 +37,10 @@ const prompts = [
   { icon: <Brain size={17} />, title: "Save a preference", text: "Remember that I prefer ", focusEnd: true },
 ];
 
-function MessageBody({ message, live, onCopy, onEdit, onRegenerate, showDocument, busy, last }: {
+function MessageBody({ message, live, onCopy, onEdit, onRegenerate, onBranch, showDocument, busy, last }: {
   message: Message; live?: boolean; onCopy: (value: string) => Promise<boolean>; onEdit?: () => void;
-  onRegenerate?: () => void; showDocument: (document: Attachment) => void; busy: boolean; last: boolean;
+  onRegenerate?: () => void; onBranch?: () => void;
+  showDocument: (document: Attachment) => void; busy: boolean; last: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const assistant = message.role === "assistant";
@@ -63,6 +66,8 @@ function MessageBody({ message, live, onCopy, onEdit, onRegenerate, showDocument
         if (await onCopy(message.content)) { setCopied(true); window.setTimeout(() => setCopied(false), 1200); }
       }}><Copy size={15} /></Button>{copied && <small role="status">Copied</small>}
       {onEdit && <Button size="icon" variant="ghost" title="Edit and resend" aria-label="Edit and resend" onClick={onEdit} disabled={busy}><Edit3 size={15} /></Button>}
+      {onBranch && <Button size="icon" variant="ghost" title="Branch from here" aria-label="Branch from here"
+        onClick={onBranch} disabled={busy}><GitBranch size={15} /></Button>}
       {last && onRegenerate && <Button size="icon" variant="ghost" title={assistant ? "Regenerate response" : "Retry response"}
         aria-label={assistant ? "Regenerate response" : "Retry response"} onClick={onRegenerate} disabled={busy}><RotateCcw size={15} /></Button>}
     </div>}
@@ -70,7 +75,7 @@ function MessageBody({ message, live, onCopy, onEdit, onRegenerate, showDocument
 }
 
 export function Chat({ user, threadId, project, providers, revision, setThread, deleted, refresh, setRunning,
-  openMenu, showProviders, showMemory, showWebsites, transferContext, maxUploadMiB }: Props) {
+  openMenu, showProviders, showMemory, showWebsites, transferContext, openConversation, maxUploadMiB }: Props) {
   const [detail, setDetail] = useState<ThreadDetail | null>(null);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<Pending[]>([]);
@@ -87,6 +92,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [browserSelected, setBrowserSelected] = useState(() =>
     typeof window !== "undefined" && window.localStorage.getItem(browserPreference) === "true");
   const [browserDevice, setBrowserDevice] = useState<BrowserDevice | null>(null);
+  const [browserLoading, setBrowserLoading] = useState("");
+  const [branching, setBranching] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
   const [providerId, setProviderId] = useState("");
   const [modelId, setModelId] = useState("");
   const [editing, setEditing] = useState<Message | null>(null);
@@ -104,6 +112,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const working = useRef(false);
   const browserModel = useRef<BrowserModel | null>(null);
   const browserAbort = useRef<AbortController | null>(null);
+  const preparation = useRef<{ controller: AbortController; promise: Promise<BrowserDevice> } | null>(null);
   const skipThread = useRef<string | null>(null);
   const nearBottom = useRef(true);
   const activeProviders = providers.filter((provider) => provider.enabled && (!user.local_models_only || provider.kind === "ollama"));
@@ -117,6 +126,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
 
   useEffect(() => () => {
     browserAbort.current?.abort();
+    preparation.current?.controller.abort();
     browserModel.current?.close();
   }, []);
 
@@ -176,10 +186,71 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     if (fileInput.current) fileInput.current.value = "";
   }
 
+  function prepareBrowserModel() {
+    if (preparation.current) return preparation.current.promise;
+    const local = browserModel.current ??= new BrowserModel();
+    const controller = new AbortController();
+    if (!local.ready) setBrowserLoading("Starting Gemma…");
+    const promise = local.load(AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
+      (percent) => setBrowserLoading(percent < 100 ? `Loading Gemma… ${percent}%` : "Starting Gemma…"),
+      () => setBrowserLoading("Starting Gemma on the CPU…"),
+    ).then((device) => {
+      controller.signal.throwIfAborted();
+      setBrowserDevice(device);
+      return device;
+    }).finally(() => {
+      if (preparation.current?.controller === controller) {
+        preparation.current = null;
+        setBrowserLoading("");
+      }
+    });
+    preparation.current = { controller, promise };
+    return promise;
+  }
+
+  function preloadBrowserModel() {
+    if (supportsBrowserAI() && !working.current && !preparation.current && !browserModel.current?.ready) {
+      void prepareBrowserModel().catch((cause) => {
+        if (cause instanceof DOMException && cause.name === "AbortError") return;
+        if (!working.current) setError(cause instanceof DOMException && cause.name === "TimeoutError"
+          ? "Gemma took too long to download or start. Try again." : errorText(cause));
+      });
+    }
+  }
+
   function selectBrowserModel(enabled: boolean) {
     setBrowserSelected(enabled);
     window.localStorage.setItem(browserPreference, String(enabled));
     setError("");
+    if (enabled) preloadBrowserModel();
+    else {
+      preparation.current?.controller.abort();
+      preparation.current = null;
+      browserModel.current?.close();
+      setBrowserDevice(null);
+      setBrowserLoading("");
+    }
+  }
+
+  async function branch(messageId: string) {
+    if (!threadId || locked || branching || working.current) return;
+    working.current = true;
+    setRunning(true); setBranching(true); setError("");
+    try {
+      const result = await api<Thread>(`/conversations/${threadId}/branches`, "POST", { message_id: messageId });
+      setThread(result);
+      void refresh();
+    } catch (cause) { setError(errorText(cause)); }
+    finally { working.current = false; setRunning(false); setBranching(false); }
+  }
+
+  function insertTemplate(text: string) {
+    const combined = draft ? `${draft}\n\n${text}` : text;
+    if (combined.length > 24000) return false;
+    setDraft(combined);
+    setTemplatesOpen(false);
+    requestAnimationFrame(() => input.current?.focus());
+    return true;
   }
 
   async function run(action: Turn["action"], content?: string, messageId?: string) {
@@ -199,14 +270,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     let device: BrowserDevice | null = null;
     try {
       if (local && controller) {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]);
-        device = await local.load(
-          signal,
-          (percent) => setNotice(percent < 100 ? `Downloading Gemma… ${percent}%` : "Starting Gemma…"),
-          () => setNotice("GPU acceleration unavailable. Starting Gemma on the CPU…"),
-        );
-        setBrowserDevice(device);
-        setNotice("");
+        device = await prepareBrowserModel();
         controller.signal.throwIfAborted();
       }
       let selectedThread = detail?.conversation;
@@ -277,6 +341,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       }
       if (accepted || targetId !== threadId) void refresh();
       browserAbort.current = null;
+      if (local && !local.ready) setBrowserDevice(null);
       working.current = false;
       setLive(""); setBusy(false); setStarted(false); setStopping(false); setRunning(false);
     }
@@ -287,6 +352,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     if (browserAbort.current) {
       setStopping(true);
       browserAbort.current.abort();
+      preparation.current?.controller.abort(browserAbort.current.signal.reason);
       return;
     }
     if (!threadId) return;
@@ -316,6 +382,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       <Button size="icon" variant="ghost" className="mobile-menu" aria-label="Open navigation" onClick={openMenu}><Menu size={20} /></Button>
       <span className="topbar-icon"><MessageSquare size={17} /></span><span className="topbar-title">{project ? `${project.name} / ${title}` : title}</span>
       <span className="topbar-spacer" />
+      {detail?.conversation.parent_id && <Button variant="ghost" size="icon" title="Open original chat"
+        aria-label="Open original chat" disabled={locked || branching}
+        onClick={() => openConversation(detail.conversation.parent_id!)}><GitBranch size={16} /></Button>}
       <button className="memory-indicator" onClick={showMemory} title="Open memories">
         <span className={user.memory_enabled ? "live-dot" : "off-dot"} />{user.memory_enabled ? "Memory active" : "Memory paused"}
       </button>
@@ -324,6 +393,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         <div className="popover-content align-right">
           <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setSummaryOpen(true); }}><Brain size={15} />Conversation summary</button>
           <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); transferContext("export"); }}><Download size={15} />Export context</button>
+          <button type="button" disabled={locked || branching} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); transferContext("handoff"); }}><Globe size={15} />Continue on a website</button>
           <button type="button" disabled={locked} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); transferContext("import"); }}><Upload size={15} />Import into chat</button>
           <button type="button" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setRenaming(true); }}><Edit3 size={15} />Rename conversation</button>
           <button type="button" disabled={locked} onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); setDeleting(true); }}><Trash2 size={15} />Delete conversation</button>
@@ -352,8 +422,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
               if (prompt.attach) fileInput.current?.click();
             }}><span>{prompt.icon}</span>{prompt.title}<ArrowRight className="prompt-arrow" size={15} /></button>)}</div>
         </div> : <div className="message-list">
-          {messages.map((message, index) => <MessageBody key={message.id} message={message} busy={locked} last={index === messages.length - 1}
+          {messages.map((message, index) => <MessageBody key={message.id} message={message} busy={locked || branching} last={index === messages.length - 1}
             onCopy={copy} showDocument={setPreview} onEdit={message.role === "user" ? () => setEditing(message) : undefined}
+            onBranch={threadId && message.id !== "pending-user" ? () => void branch(message.id) : undefined}
             onRegenerate={message.role === "user" || messages[index - 1]?.role === "user"
               ? () => void run("regenerate", undefined, message.id) : undefined} />)}
           {live && <MessageBody message={{ id: "live", role: "assistant", content: live, status: "complete",
@@ -366,9 +437,10 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       {showBottom && <Button size="icon" variant="secondary" className="jump-bottom" aria-label="Scroll to latest message" onClick={scrollDown}><ArrowDown size={17} /></Button>}
       <div className="composer-wrap">
         <FormError value={error} />
+        {browserSelected && browserLoading && <div className="route-note" role="status">{browserLoading}</div>}
         {notice && <div className="route-note" role="status"><GitBranch size={15} />{notice}</div>}
         {!activeProviders.length && !browserSelected && <div className="provider-hint"><CircleHelp size={15} />
-          <button type="button" onClick={() => selectBrowserModel(true)}>Use Browser AI <ArrowRight size={14} /></button>
+          <button type="button" title="First use downloads about 325 MB" onClick={() => selectBrowserModel(true)}>Use Browser AI <ArrowRight size={14} /></button>
           <button type="button" onClick={showProviders}>Connect a model</button>
           <button type="button" onClick={showWebsites}>Open AI websites</button></div>}
         {browserSelected && !busy && !messages.length && <div className="provider-hint"><Cpu size={15} />
@@ -378,7 +450,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
             <FileText size={14} />{item.file.name}<button type="button" aria-label={`Remove ${item.file.name}`} disabled={busy}
               onClick={() => setPending((current) => current.filter((_, index) => index !== i))}><X size={14} /></button></span>)}</div>
           <textarea ref={input} rows={1} aria-label="Message Relay" value={draft} maxLength={24000}
-            placeholder="Message Relay…" disabled={loading || locked} onChange={(event) => setDraft(event.target.value)}
+            placeholder="Message Relay…" disabled={loading || locked || branching} onChange={(event) => setDraft(event.target.value)}
+            onFocus={() => { if (browserSelected) preloadBrowserModel(); }}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -390,10 +463,13 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
               aria-label="Attach files" onChange={(event) => addFiles(event.target.files)} tabIndex={-1} />
             <Button variant="ghost" size="icon" type="button" title="Attach documents" aria-label="Attach documents"
               disabled={locked || loading} onClick={() => fileInput.current?.click()}><Paperclip size={18} /></Button>
+            <Button variant="ghost" size="icon" type="button" title="Prompt templates" aria-label="Prompt templates"
+              disabled={locked || loading || branching} onClick={() => setTemplatesOpen(true)}><FileText size={17} /></Button>
             <div className="composer-divider" />
             <details className="menu-popover model-popover">
               <summary aria-label="Model and provider selection">{browserSelected ? <Cpu size={17} /> : <GitBranch size={17} />}
-                <span>{browserSelected ? (browserDevice ? `Browser AI · ${browserDevice === "webgpu" ? "GPU" : "CPU"}` : "Browser AI")
+                <span>{browserSelected ? (browserDevice ? `Browser AI · Ready (${browserDevice === "webgpu" ? "GPU" : "CPU"})`
+                  : browserLoading ? "Browser AI · Loading" : "Browser AI")
                   : automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
               <div className="popover-content model-menu">
                 <label>Model source<select aria-label="Model source" className="field-input" value={browserSelected ? "browser" : "provider"}
@@ -438,6 +514,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         <div className="form-actions"><Button type="button" variant="secondary" onClick={() => setEditing(null)}>Cancel</Button>
           <Button type="submit"><ArrowUp size={16} />Resend</Button></div></form>
     </Modal>}
+    {templatesOpen && <PromptTemplates close={() => setTemplatesOpen(false)} insert={insertTemplate} />}
     {renaming && threadId && <RenameForm id={threadId} title={title} close={() => setRenaming(false)}
       saved={(next) => { setRenaming(false); setDetail((old) => old && ({ ...old, conversation: { ...old.conversation, title: next } })); void refresh(); }} />}
     {deleting && <Confirm title="Delete conversation?" description="This removes its messages, chat attachments, and linked memories learned in this chat."

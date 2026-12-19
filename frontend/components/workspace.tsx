@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BarChart3, Brain, Cable, Database, Folder, Globe, Menu, MessageSquare, Plus, Search, Settings, X } from "lucide-react";
-import { api, ApiError, displayDate, errorText, type DocumentInfo, type Memory, type Project, type Provider, type Thread, type User } from "@/lib/api";
+import { api, ApiError, displayDate, errorText, type DocumentInfo, type Memory, type Project, type Provider, type SearchResult, type Thread, type ThreadDetail, type User } from "@/lib/api";
 import type { TransferKind } from "@/lib/external";
 import { AuthView } from "./auth-view";
 import { Chat } from "./chat";
@@ -23,29 +23,54 @@ const sections = [
 ] as const;
 type PanelId = typeof sections[number]["id"] | "settings" | "chat";
 
-function SearchDialog({ close, choose }: { close: () => void; choose: (thread: Thread) => void }) {
+function SearchDialog({ close, choose, projects }: {
+  close: () => void; choose: (thread: Thread) => void; projects: Project[];
+}) {
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Thread[]>([]);
+  const [filters, setFilters] = useState({ project_id: "", model: "", website: "", updated_from: "", updated_through: "" });
+  const [results, setResults] = useState<SearchResult[]>([]);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let live = true;
     const timeout = window.setTimeout(() => {
-      api<Thread[]>(`/conversations?q=${encodeURIComponent(query.trim())}`).then((threads) => {
+      const parameters = new URLSearchParams(Object.entries({ q: query.trim(), ...filters }).filter(([, value]) => value));
+      if (filters.updated_from || filters.updated_through) {
+        parameters.set("timezone", Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC");
+      }
+      api<SearchResult[]>(`/conversations?${parameters}`).then((threads) => {
         if (live) { setResults(threads); setError(""); }
       }).catch((cause) => { if (live) setError(errorText(cause)); })
         .finally(() => { if (live) setLoading(false); });
     }, 180);
     return () => { live = false; window.clearTimeout(timeout); };
-  }, [query]);
+  }, [query, filters]);
+  function filter(key: keyof typeof filters, value: string) {
+    setLoading(true);
+    setFilters((current) => ({ ...current, [key]: value }));
+  }
   return <Modal title="Search conversations" close={close}>
     <label className="search-field search-dialog-field"><Search size={18} />
       <Input autoFocus aria-label="Search conversations" placeholder="Search titles and messages…" value={query} maxLength={160}
         onChange={(event) => { setLoading(true); setQuery(event.target.value); }} />
     </label>
+    <div className="editor-form search-filters">
+      <label>Project<select className="field-input" value={filters.project_id} onChange={(event) => filter("project_id", event.target.value)}>
+        <option value="">All projects and personal chats</option>
+        {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select></label>
+      <div className="form-grid">
+        <label>Model<Input value={filters.model} maxLength={150} onChange={(event) => filter("model", event.target.value)} /></label>
+        <label>Website<Input value={filters.website} maxLength={100} onChange={(event) => filter("website", event.target.value)} /></label>
+        <label>Updated from<Input type="date" value={filters.updated_from} onChange={(event) => filter("updated_from", event.target.value)} /></label>
+        <label>Updated through<Input type="date" value={filters.updated_through} onChange={(event) => filter("updated_through", event.target.value)} /></label>
+      </div>
+    </div>
     <FormError value={error} />
     {loading ? <Spinner label="Searching…" /> : results.length ? <div className="search-results">{results.slice(0, 30).map((thread) =>
-      <button key={thread.id} onClick={() => choose(thread)}><MessageSquare size={15} /><span>{thread.title}</span><small>{displayDate(thread.updated_at)}</small></button>
+      <button key={thread.id} onClick={() => choose(thread)}><MessageSquare size={15} />
+        <span>{thread.title}{thread.snippet && <small className="search-snippet">{thread.snippet}</small>}</span>
+        <small>{displayDate(thread.updated_at)}</small></button>
     )}</div> : !error && <p className="section-note">No conversations found.</p>}
   </Modal>;
 }
@@ -72,7 +97,7 @@ export function Workspace() {
   const [mobile, setMobile] = useState(false);
   const [search, setSearch] = useState(false);
   const [running, setRunning] = useState(false);
-  const [transfer, setTransfer] = useState<{ mode: TransferKind; current?: Thread | null } | null>(null);
+  const [transfer, setTransfer] = useState<{ mode: TransferKind; current?: Thread | null; sourceName?: string } | null>(null);
   const [workspaceReady, setWorkspaceReady] = useState(false);
   const session = useRef<string | null>(null);
 
@@ -175,6 +200,14 @@ export function Workspace() {
     setThread(item); setDraftProject(item.project_id); rememberThread(item.id); navigate("chat"); setSearch(false);
   }
 
+  async function openConversation(id: string) {
+    if (running) return;
+    const local = threads.find((item) => item.id === id);
+    try {
+      openChat(local || (await api<ThreadDetail>(`/conversations/${encodeURIComponent(id)}`)).conversation);
+    } catch (cause) { setWorkspaceError(errorText(cause)); }
+  }
+
   async function logout() {
     await api("/auth/logout", "POST");
     session.current = null;
@@ -233,6 +266,7 @@ export function Workspace() {
           deleted={() => { newChat(); void refresh(); }} refresh={updateWorkspace} setRunning={setRunning}
           openMenu={() => setMobile(true)} showProviders={() => navigate("providers")}
           showWebsites={() => navigate("websites")} transferContext={(mode) => setTransfer({ mode, current: thread })}
+          openConversation={(id) => void openConversation(id)}
           showMemory={() => navigate("memories", chatProject?.id || "all")} />
       </div>
       {page !== "chat" && <>
@@ -255,11 +289,13 @@ export function Workspace() {
         </div>
       </>}
     </main>
-    {search && <SearchDialog close={() => setSearch(false)} choose={openChat} />}
-    {transfer?.mode === "export" && <ContextExport threads={transferThreads} projects={projects}
-      current={transfer.current} close={closeTransfer} />}
+    {search && <SearchDialog close={() => setSearch(false)} choose={openChat} projects={projects} />}
+    {(transfer?.mode === "export" || transfer?.mode === "handoff") && <ContextExport threads={transferThreads} projects={projects}
+      current={transfer.current} close={closeTransfer} handoff={transfer.mode === "handoff" ? (current, sourceName) => {
+        setTransfer({ mode: "import", current, sourceName });
+      } : undefined} />}
     {transfer?.mode === "import" && <ContextImport threads={transferThreads} projects={projects}
-      current={transfer.current} close={closeTransfer} saved={(item) => {
+      current={transfer.current} close={closeTransfer} sourceName={transfer.sourceName} saved={(item) => {
         closeTransfer(); openChat(item); setRevision((value) => value + 1); void refresh();
       }} />}
   </div>;

@@ -11,6 +11,194 @@ async function register(page: Page, name: string) {
   await expect(page.getByRole("heading", { name: `How can I help, ${name}?` })).toBeVisible();
 }
 
+async function seedThread(page: Page, title: string, messages: { role: string; content: string }[], source?: string,
+                          projectId?: string) {
+  const response = await page.request.post("/api/context/import", {
+    headers: { "X-Workspace-Request": "1" },
+    data: { archive: { format: "relay-context", version: 1, title, messages }, source, project_id: projectId },
+  });
+  expect(response.status()).toBe(201);
+  const { id } = await response.json();
+  await page.goto(`/?chat=${id}`);
+  return id as string;
+}
+
+test("branches from a message and opens the intact original", async ({ page }) => {
+  await register(page, "Branch");
+  const parent = await seedThread(page, "Planning", [
+    { role: "user", content: "Original prompt" },
+    { role: "assistant", content: "First answer" },
+    { role: "user", content: "Later question" },
+  ]);
+  const answer = page.getByRole("article", { name: "Assistant response" });
+  await answer.getByRole("button", { name: "Branch from here" }).click();
+  await expect(page).not.toHaveURL(new RegExp(parent));
+  await expect(answer).toContainText("First answer");
+  await expect(page.getByText("Later question", { exact: true })).toHaveCount(0);
+  await page.reload();
+  await page.getByRole("button", { name: "Open original chat" }).click();
+  await expect(page).toHaveURL(new RegExp(parent));
+  await expect(page.getByText("Later question", { exact: true })).toBeVisible();
+});
+
+test("preloads Browser AI and shares the same load with Send", async ({ page }) => {
+  await page.addInitScript(() => {
+    class ModelWorker extends EventTarget {
+      private ready = () => this.emit({ type: "ready" });
+      constructor() {
+        super();
+        window.addEventListener("relay-test-model-ready", this.ready);
+      }
+      private emit(data: unknown) { this.dispatchEvent(new MessageEvent("message", { data })); }
+      postMessage(message: { type: string }) {
+        if (message.type === "load") {
+          document.documentElement.dataset.modelLoads = String(Number(document.documentElement.dataset.modelLoads || 0) + 1);
+          this.emit({ type: "device", device: "wasm" });
+          this.emit({ type: "progress", percent: 25 });
+        } else {
+          this.emit({ type: "delta", text: "Preloaded reply." });
+          this.emit({ type: "done" });
+        }
+      }
+      terminate() { window.removeEventListener("relay-test-model-ready", this.ready); }
+    }
+    Object.defineProperty(window, "Worker", { value: ModelWorker });
+  });
+  await register(page, "Preload");
+  await page.getByRole("button", { name: "Use Browser AI" }).click();
+  const picker = page.getByLabel("Model and provider selection");
+  await expect(picker).toContainText("Loading");
+  await expect(page.locator("html")).toHaveAttribute("data-model-loads", "1");
+  await page.getByRole("textbox", { name: "Message Relay" }).fill("Hello");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByRole("article", { name: "Your message" })).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event("relay-test-model-ready")));
+  await expect(picker).toContainText("Ready");
+  await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("Preloaded reply.");
+  await expect(page.locator("html")).toHaveAttribute("data-model-loads", "1");
+});
+
+test("hands off to a saved website and imports into the originating chat", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-write"]);
+  await context.route("https://handoff.example.test/**", (route) => route.fulfill({ body: "<h1>Handoff target</h1>" }));
+  await register(page, "Handoff");
+  const bookmark = await page.request.post("/api/ai-websites", {
+    headers: { "X-Workspace-Request": "1" }, data: { name: "Review site", url: "https://handoff.example.test/" },
+  });
+  expect(bookmark.status()).toBe(201);
+  const id = await seedThread(page, "Handoff chat", [{ role: "user", content: "Review this change" }]);
+  await page.getByLabel("Conversation options").click();
+  await page.getByRole("button", { name: "Continue on a website" }).click();
+  const handoff = page.getByRole("dialog", { name: "Continue on a website" });
+  await expect(handoff.getByLabel("AI website")).toHaveValue("https://handoff.example.test/");
+  await handoff.getByRole("button", { name: "Preview context" }).click();
+  await expect(handoff.getByLabel("Context preview")).toHaveValue(/Review this change/);
+  await handoff.getByRole("button", { name: "Copy context" }).click();
+  await expect(handoff.getByText("Context copied.")).toBeVisible();
+  const link = handoff.getByRole("link", { name: "Open Review site" });
+  await expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  const opened = context.waitForEvent("page");
+  await link.click();
+  const popup = await opened;
+  await expect(popup.getByRole("heading", { name: "Handoff target" })).toBeVisible();
+  await popup.close();
+  await handoff.getByRole("button", { name: "Import reply" }).click();
+  const importer = page.getByRole("dialog", { name: "Import context" });
+  await expect(importer.getByLabel("Import into")).toHaveValue(id);
+  await expect(importer.getByLabel("Website name")).toHaveValue("Review site");
+  await importer.getByLabel("Website reply").fill("Review completed.");
+  await importer.getByRole("button", { name: "Import context" }).click();
+  await expect(page).toHaveURL(new RegExp(id));
+  await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("Review completed.");
+});
+
+test("keeps the selected handoff website when bookmarks finish loading", async ({ page }) => {
+  await register(page, "Handoff");
+  await seedThread(page, "Handoff preferences", [{ role: "user", content: "Review notes" }]);
+  let resolveBookmarks = () => {};
+  const waitForSelection = new Promise<void>((resolve) => { resolveBookmarks = resolve; });
+  await page.route("**/api/ai-websites", async (route) => {
+    await waitForSelection;
+    await route.fulfill({ json: [{ id: "bookmark", name: "Saved site", url: "https://saved.example.test/" }] });
+  });
+  try {
+    await page.getByLabel("Conversation options").click();
+    await page.getByRole("button", { name: "Continue on a website" }).click();
+    const website = page.getByRole("combobox", { name: "AI website" });
+    await website.selectOption("https://claude.ai/new");
+    resolveBookmarks();
+    await expect(website.getByRole("option", { name: /Saved site/ })).toBeAttached();
+    await expect(website).toHaveValue("https://claude.ai/new");
+  } finally {
+    resolveBookmarks();
+  }
+});
+
+test("filters history by project, model, website and date with a matching snippet", async ({ page }) => {
+  await register(page, "Search");
+  const response = await page.request.post("/api/projects", {
+    headers: { "X-Workspace-Request": "1" }, data: { name: "Launch project" },
+  });
+  expect(response.status()).toBe(201);
+  const project = await response.json();
+  const id = await seedThread(page, "Launch notes", [
+    { role: "user", content: "The release keyword is mountain." },
+    { role: "assistant", content: "Ready to review." },
+  ], "Review site", project.id);
+  const request = { "X-Workspace-Request": "1" };
+  const turn = await page.request.post(`/api/conversations/${id}/browser`, { headers: request, data: { content: "Next action?" } });
+  expect(turn.status()).toBe(201);
+  const generation = await turn.json();
+  const done = await page.request.put(`/api/conversations/${id}/browser/${generation.generation_id}`, {
+    headers: request, data: { status: "complete", content: "Proceed with review." },
+  });
+  expect(done.status()).toBe(200);
+  await page.getByRole("button", { name: /Search Ctrl/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Search conversations" });
+  await dialog.getByRole("textbox", { name: "Search conversations" }).fill("mountain");
+  await dialog.getByRole("combobox", { name: "Project", exact: true }).selectOption(project.id);
+  await dialog.getByLabel("Model").fill("Gemma");
+  await dialog.getByLabel("Website").fill("Review site");
+  const results = page.waitForResponse((response) =>
+    new URL(response.url()).searchParams.get("updated_from") === "2001-01-01");
+  await dialog.getByLabel("Updated from").fill("2001-01-01");
+  const filtered = await results;
+  expect(filtered.status()).toBe(200);
+  expect(new URL(filtered.url()).searchParams.get("timezone")).toBe(
+    await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"));
+  await expect(dialog.getByRole("button", { name: /Launch notes/ })).toContainText("The release keyword is mountain.");
+  await dialog.getByLabel("Updated through").fill("2001-01-02");
+  await expect(dialog.getByText("No conversations found.")).toBeVisible();
+  await dialog.getByLabel("Updated through").fill("");
+  await dialog.getByLabel("Website").fill("Different website");
+  await expect(dialog.getByText("No conversations found.")).toBeVisible();
+});
+
+test("creates, fills, edits and deletes a reusable prompt template", async ({ page }) => {
+  await register(page, "Templates");
+  const draft = page.getByRole("textbox", { name: "Message Relay" });
+  await draft.fill("Existing draft");
+  const open = page.getByRole("button", { name: "Prompt templates" });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "Prompt templates" });
+  await dialog.getByRole("button", { name: "New template" }).click();
+  await dialog.getByLabel("Template title").fill("Code review");
+  await dialog.getByLabel("Template text").fill("Review {goal}. Prioritize {goal}.");
+  await dialog.getByRole("button", { name: "Save template" }).click();
+  await dialog.getByLabel("goal", { exact: true }).fill("readability");
+  await dialog.getByRole("button", { name: "Insert into draft" }).click();
+  await expect(draft).toHaveValue("Existing draft\n\nReview readability. Prioritize readability.");
+  await page.reload();
+  await open.click();
+  await dialog.getByRole("button", { name: "Edit template" }).click();
+  await dialog.getByLabel("Template title").fill("Revised review");
+  await dialog.getByRole("button", { name: "Save template" }).click();
+  await expect(dialog.getByRole("option", { name: "Revised review" })).toBeAttached();
+  await dialog.getByRole("button", { name: "Delete template" }).click();
+  await dialog.getByRole("button", { name: "Delete template" }).click();
+  await expect(dialog.getByText("Save a prompt to reuse it in any chat.")).toBeVisible();
+});
+
 test("creates a project, saves and edits memory, previews knowledge, and switches theme", async ({ page }) => {
   await register(page, "Taylor");
   const nav = page.getByRole("complementary", { name: "Workspace navigation" });

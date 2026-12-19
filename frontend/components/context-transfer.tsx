@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
-import { Copy, Download, Upload } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { Copy, Download, ExternalLink, Upload } from "lucide-react";
 import { api, errorText, type Project, type Thread } from "@/lib/api";
-import { contextText, suggestedWebsites, type ContextArchive } from "@/lib/external";
+import { contextText, suggestedWebsites, type ContextArchive, type Website } from "@/lib/external";
 import { FormError, Modal } from "./shared";
 import { Button } from "./ui/button";
 import { Input, Textarea } from "./ui/input";
@@ -15,13 +15,31 @@ function threadLabel(thread: Thread, projects: Project[]) {
   return project ? `${project.name} / ${thread.title}` : thread.title;
 }
 
-export function ContextExport({ threads, projects, current, close }: Destinations) {
+export function ContextExport({ threads, projects, current, close, handoff }: Destinations & {
+  handoff?: (thread: Thread, website: string) => void;
+}) {
   const [selected, setSelected] = useState(current?.id || threads[0]?.id || "");
   const [archive, setArchive] = useState<ContextArchive | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [websites, setWebsites] = useState<Website[]>([]);
+  const [websiteUrl, setWebsiteUrl] = useState<string | null>(null);
+  const [websiteError, setWebsiteError] = useState("");
   const preview = archive ? contextText(archive) : "";
+  const destinations = [...websites, ...suggestedWebsites.filter((site) => !websites.some(({ url }) => url === site.url))];
+  const website = destinations.find((site) => site.url === websiteUrl) || destinations[0];
+  const conversation = threads.find((thread) => thread.id === selected);
+  const isHandoff = Boolean(handoff);
+
+  useEffect(() => {
+    if (!isHandoff) return;
+    let active = true;
+    api<Website[]>("/ai-websites").then((rows) => {
+      if (active) setWebsites(rows);
+    }).catch((cause) => { if (active) setWebsiteError(errorText(cause)); });
+    return () => { active = false; };
+  }, [isHandoff]);
 
   function clearPreview() { setArchive(null); setCopied(false); setError(""); }
 
@@ -53,7 +71,15 @@ export function ContextExport({ threads, projects, current, close }: Destination
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  return <Modal title="Export context" description="Review your context, then copy it into an AI website or save it as a Relay archive." wide close={close}>
+  return <Modal title={handoff ? "Continue on a website" : "Export context"} description={handoff
+    ? "Review and copy context, open your website, and return here to import its reply."
+    : "Review your context, then copy it into an AI website or save it as a Relay archive."} wide close={close}>
+    {handoff && <div className="editor-form context-handoff">
+      <label>AI website<select className="field-input" value={website?.url ?? ""} onChange={(event) => setWebsiteUrl(event.target.value)}>
+        {destinations.map((site) => <option key={site.url} value={site.url}>{site.name} · {new URL(site.url).hostname}</option>)}
+      </select></label>
+      <FormError value={websiteError} />
+    </div>}
     <form className="editor-form" onSubmit={load} onChange={clearPreview}>
       <label>Conversation<select className="field-input" value={selected} disabled={busy}
         onChange={(event) => setSelected(event.target.value)}>
@@ -70,8 +96,16 @@ export function ContextExport({ threads, projects, current, close }: Destination
         ? "This preview includes recent history within the export limit. Attached files are excluded."
         : "Attached files are excluded."}</small>
       <div className="form-actions">
-        <Button type="button" variant="secondary" onClick={download}><Download size={16} />Download JSON</Button>
+        {!handoff && <Button type="button" variant="secondary" onClick={download}><Download size={16} />Download JSON</Button>}
         <Button type="button" onClick={() => void copy()}><Copy size={16} />Copy context</Button>
+        {handoff && website && conversation && <>
+          <Button asChild variant="secondary"><a href={website.url} target="_blank" rel="noopener noreferrer">
+            <ExternalLink size={16} />Open {website.name}
+          </a></Button>
+          <Button type="button" variant="secondary" onClick={() => handoff(conversation, website.name)}>
+            <Upload size={16} />Import reply
+          </Button>
+        </>}
       </div>
       {copied && <span role="status" className="saved-message">Context copied.</span>}
     </div>}
@@ -79,7 +113,9 @@ export function ContextExport({ threads, projects, current, close }: Destination
   </Modal>;
 }
 
-export function ContextImport({ threads, projects, current, close, saved }: Destinations & { saved: (thread: Thread) => void }) {
+export function ContextImport({ threads, projects, current, close, saved, sourceName }: Destinations & {
+  saved: (thread: Thread) => void; sourceName?: string;
+}) {
   const [format, setFormat] = useState<"paste" | "archive">("paste");
   const [destination, setDestination] = useState(current?.id || "");
   const [project, setProject] = useState(current?.project_id || "");
@@ -144,7 +180,8 @@ export function ContextImport({ threads, projects, current, close, saved }: Dest
       </select></label>}
       {format === "paste" ? <>
         {!destination && <label>Conversation title<Input name="title" maxLength={100} disabled={busy} /></label>}
-        <label>Website name <small>Optional source label</small><Input name="source" list="import-website-names" maxLength={100} disabled={busy} /></label>
+        <label>Website name <small>Optional source label</small><Input name="source" list="import-website-names"
+          defaultValue={sourceName} maxLength={100} disabled={busy} /></label>
         <datalist id="import-website-names">{suggestedWebsites.map(({ name }) => <option key={name} value={name} />)}</datalist>
         <label>Your prompt <small>Optional</small><Textarea name="prompt" rows={2} maxLength={24000} disabled={busy} /></label>
         <label>Website reply<Textarea name="reply" rows={6} maxLength={80000} required disabled={busy} /></label>

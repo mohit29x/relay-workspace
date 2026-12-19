@@ -5,7 +5,10 @@ export type User = {
 export type Preferences = Omit<User, "id" | "email">;
 export type ProjectInput = { name: string; description: string; instructions: string; preferred_model: string };
 export type Project = ProjectInput & { id: string; created_at: string; updated_at: string };
-export type Thread = { id: string; title: string; project_id: string | null; created_at: string; updated_at: string };
+export type Thread = {
+  id: string; title: string; project_id: string | null; created_at: string; updated_at: string; parent_id?: string | null;
+};
+export type SearchResult = Thread & { snippet?: string | null };
 export type Source = { label: string; filename: string; position: number; document_id: string };
 export type Attachment = { id: string; filename: string };
 export type Message = {

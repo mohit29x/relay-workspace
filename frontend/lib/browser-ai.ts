@@ -34,6 +34,8 @@ export class BrowserModel {
   private device: BrowserDevice | null = null;
   private preferGpu = true;
 
+  get ready() { return this.device !== null; }
+
   private request(
     data: ModelRequest, signal: AbortSignal, receive: (event: ModelEvent) => void,
   ): Promise<void> {

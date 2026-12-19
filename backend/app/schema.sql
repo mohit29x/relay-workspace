@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     FOREIGN KEY (user_id, project_id) REFERENCES projects(user_id, id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS conversations_recent ON conversations(user_id, updated_at DESC);
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS parent_id uuid REFERENCES conversations(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS conversations_parent ON conversations(parent_id);
 
 CREATE TABLE IF NOT EXISTS messages (
     id uuid PRIMARY KEY,
@@ -107,6 +109,14 @@ CREATE TABLE IF NOT EXISTS ai_websites (
     url text NOT NULL,
     UNIQUE (user_id, url)
 );
+
+CREATE TABLE IF NOT EXISTS prompt_templates (
+    id uuid PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title text NOT NULL,
+    content text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS prompt_templates_owner ON prompt_templates(user_id);
 
 CREATE TABLE IF NOT EXISTS memories (
     id uuid PRIMARY KEY,

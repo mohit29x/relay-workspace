@@ -41,7 +41,8 @@ class RequestGuard:
                 or headers.get(b"sec-fetch-site") == b"cross-site"):
             await JSONResponse({"detail": "Request origin could not be verified."}, 403)(scope, receive, secure_send)
             return
-        limit = 11 * 1024 * 1024 if headers.get(b"content-type", b"").startswith(b"multipart/form-data") else 256 * 1024
+        upload = scope["method"] == "POST" and scope["path"].rstrip("/") == "/api/documents"
+        limit = 11 * 1024 * 1024 if upload and headers.get(b"content-type", b"").startswith(b"multipart/form-data") else 256 * 1024
         data = bytearray()
         while True:
             message = await receive()

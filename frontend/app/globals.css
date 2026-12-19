@@ -252,6 +252,8 @@ button.attachment-chip:hover { border-color: var(--accent); color: var(--text); 
 .search-field:focus-within { border-color: var(--accent); }
 .search-field .field-input { border: 0; padding-left: 0; background: transparent; }
 .search-dialog-field { margin-bottom: 12px; }
+.search-filters { margin-bottom: 14px; }
+.search-results .search-snippet { display: block; overflow: hidden; text-overflow: ellipsis; }
 .compact-select { width: auto; min-width: 127px; max-width: 65%; }
 .empty-state { min-height: 230px; display: grid; align-content: center; justify-items: center; gap: 8px; text-align: center; padding: 24px; border: 1px dashed var(--line-strong); border-radius: 14px; }
 .empty-state h2 { font-size: 19px; letter-spacing: -.04em; }
@@ -317,6 +319,7 @@ button.row-link:hover strong { color: var(--accent); }
 .website-transfer p { color: var(--muted); font-size: 13px; margin-top: 3px; }
 .website-transfer .row-actions, .context-preview .form-actions { flex-wrap: wrap; }
 .context-preview { margin: 14px 0 7px; }
+.context-handoff { margin-bottom: 12px; }
 .context-preview .section-note { padding: 0; }
 .settings-card .compact-select { width: min(210px, 100%); max-width: none; }
 .settings-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
