@@ -92,11 +92,12 @@ const examples: Record<ProviderKind, string> = {
 };
 const blankModel = (): Model => ({ id: "", context_window: 16384, max_output: 2048, input_price: null, output_price: null });
 
-export function ProviderForm({ provider, localOnly, discovered, close, saved }:
-  { provider?: Provider; localOnly: boolean; discovered: string[]; close: () => void; saved: () => void }) {
+export function ProviderForm({ provider, localOnly, ollamaConfigured, discovered, close, saved }:
+  { provider?: Provider; localOnly: boolean; ollamaConfigured: boolean; discovered: string[]; close: () => void; saved: () => void }) {
   const [kind, setKind] = useState<ProviderKind>(provider?.kind || (localOnly ? "ollama" : "openai"));
   const [name, setName] = useState(provider?.name || providerNames[kind]);
-  const kinds = localOnly && !provider ? [["ollama", providerNames.ollama]] : Object.entries(providerNames);
+  const kinds = localOnly && !provider ? [["ollama", providerNames.ollama]]
+    : Object.entries(providerNames).filter(([value]) => value !== "ollama" || ollamaConfigured);
   const [models, setModels] = useState<Model[]>(provider?.models || [blankModel()]);
   const [detecting, setDetecting] = useState(false);
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);

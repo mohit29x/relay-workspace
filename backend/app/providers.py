@@ -10,6 +10,7 @@ from .db import many, one
 from .models import ProviderInput
 
 router = APIRouter(prefix="/api/providers")
+OLLAMA_NOT_CONFIGURED = "This Relay server has no Ollama connection. Use Browser AI here or open Relay locally to use Ollama."
 PUBLIC = """
     id, kind, name, enabled, priority, requests_per_minute, models, availability,
     last_checked_at, unavailable_until, (secret IS NOT NULL) AS has_key
@@ -26,10 +27,13 @@ async def list_providers(request: Request, user=Depends(current_user)):
 @router.post("/ollama/models")
 async def discover_ollama_models(request: Request, user=Depends(current_user)):
     state = request.app.state
+    url = state.settings.ollama_base_url
+    if not url:
+        raise HTTPException(409, OLLAMA_NOT_CONFIGURED)
     if not await state.limits.take(f"provider-check:{user['id']}", 15):
         raise HTTPException(429, "Try checking connections again in a minute.")
     try:
-        models = await Ollama(state.http, None, state.settings.ollama_base_url).check()
+        models = await Ollama(state.http, None, url).check()
     except (ProviderError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise HTTPException(502, "Ollama is unavailable to this Relay server. Start Ollama and try again.") from exc
     return {"models": models}
@@ -37,6 +41,8 @@ async def discover_ollama_models(request: Request, user=Depends(current_user)):
 
 def encrypted_key(request, data, existing=None):
     if data.kind == "ollama":
+        if not request.app.state.settings.ollama_base_url:
+            raise HTTPException(409, OLLAMA_NOT_CONFIGURED)
         return None
     if data.api_key:
         return request.app.state.cipher.encrypt(data.api_key.encode()).decode()
@@ -134,6 +140,8 @@ async def check_provider(provider_id: UUID, request: Request, user=Depends(curre
                              (user["id"], provider_id))
     if not provider:
         raise HTTPException(404, "Provider connection not found.")
+    if provider["kind"] == "ollama" and not state.settings.ollama_base_url:
+        raise HTTPException(409, OLLAMA_NOT_CONFIGURED)
     if provider["kind"] != "ollama" and await cloud_models_paused(state, user["id"]):
         raise HTTPException(409, "Cloud connections are paused in Local models only mode.")
     if not await state.limits.take(f"provider-check:{user['id']}", 15):

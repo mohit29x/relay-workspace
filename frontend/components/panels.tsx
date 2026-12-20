@@ -54,8 +54,8 @@ export function statusLabel(provider: Provider) {
   return { available: "Available", unavailable: "Unavailable", unchecked: "Unverified", rate_limited: "Rate limited" }[provider.availability];
 }
 
-export function ProvidersPanel({ providers, localOnly, refresh }: {
-  providers: Provider[]; localOnly: boolean; refresh: () => Promise<void>;
+export function ProvidersPanel({ providers, localOnly, ollamaConfigured, openChat, refresh }: {
+  providers: Provider[]; localOnly: boolean; ollamaConfigured: boolean; openChat: () => void; refresh: () => Promise<void>;
 }) {
   const [edit, setEdit] = useState<Provider | "new" | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
@@ -71,22 +71,28 @@ export function ProvidersPanel({ providers, localOnly, refresh }: {
     } catch (cause) { setError(errorText(cause)); }
     finally { setChecking(null); }
   }
-  const add = <Button onClick={() => setEdit("new")}><Plus size={17} />Connect provider</Button>;
+  const browserOnly = localOnly && !ollamaConfigured;
+  const add = browserOnly ? undefined : <Button onClick={() => setEdit("new")}><Plus size={17} />Connect provider</Button>;
   return <Panel title="AI providers" description="Manage connections, model availability, and routing priority." action={add}>
     <FormError value={error} />
-    {providers.length === 0 ? <Empty icon={<Cable />} title="Connect your first provider"
-      text={localOnly ? "Connect an Ollama server to run local models." : "Add OpenAI, Anthropic, Google Gemini, or an Ollama server to start chatting."}
-      action={add} /> :
+    {!ollamaConfigured && <div className="callout"><Cable size={17} />
+      To use Ollama on your computer, open Relay locally. On this site, choose Browser AI to chat without an API key.
+    </div>}
+    {providers.length === 0 ? <Empty icon={<Cable />} title={browserOnly ? "Choose a Browser AI model" : "Connect your first provider"}
+      text={browserOnly ? "Open the model picker in chat to choose Gemma or Qwen3."
+        : localOnly ? "Connect an Ollama server to run local models." : "Connect a provider to use its models in chat."}
+      action={browserOnly ? <Button onClick={openChat}>Open chat</Button> : add} /> :
       <div className="entity-grid">{providers.map((provider) => {
         const paused = localOnly && provider.kind !== "ollama";
+        const unconfigured = provider.kind === "ollama" && !ollamaConfigured;
         const result = results[provider.id];
         const availableModels = result?.ok ? provider.models.filter((model) =>
           !result.models.includes(model.id.replace(/^models\//, ""))).length : 0;
         return <article key={provider.id} className="entity-card">
           <div className="entity-head">
             <span className={`entity-icon provider-${provider.kind}`}><Cable size={19} /></span>
-            <span className={`status-pill status-${!paused && provider.enabled ? provider.availability : "disabled"}`}>
-              {paused ? "Paused by local-only mode" : statusLabel(provider)}
+            <span className={`status-pill status-${!paused && !unconfigured && provider.enabled ? provider.availability : "disabled"}`}>
+              {unconfigured ? "Ollama server required" : paused ? "Paused by local-only mode" : statusLabel(provider)}
             </span>
           </div>
           <div><h2>{provider.name}</h2><p>{providerNames[provider.kind]} · Priority {provider.priority}</p></div>
@@ -96,17 +102,18 @@ export function ProvidersPanel({ providers, localOnly, refresh }: {
             {availableModels > 0 && ` ${availableModels} configured models were absent from the provider’s list.`}
           </p>}
           <footer className="entity-actions">
-            <Button variant="secondary" size="sm" onClick={() => check(provider)} disabled={paused || checking !== null}>
+            <Button variant="secondary" size="sm" onClick={() => check(provider)} disabled={paused || unconfigured || checking !== null}>
               <Activity size={14} />{checking === provider.id ? "Checking…" : "Check connection"}
             </Button>
-            <Button size="icon" variant="ghost" title="Edit provider" aria-label={`Edit ${provider.name}`} onClick={() => setEdit(provider)}><Edit3 size={16} /></Button>
+            <Button size="icon" variant="ghost" title="Edit provider" aria-label={`Edit ${provider.name}`}
+              disabled={unconfigured} onClick={() => setEdit(provider)}><Edit3 size={16} /></Button>
             <Button size="icon" variant="ghost" title="Remove provider" aria-label={`Remove ${provider.name}`}
               onClick={() => deletion.remove({ path: `/providers/${provider.id}`, title: "Remove provider?",
                 description: `Remove ${provider.name} and its saved key. Past usage will remain in your dashboard.` })}><Trash2 size={16} /></Button>
           </footer>
         </article>;
       })}</div>}
-    {edit && <ProviderForm localOnly={localOnly} provider={edit === "new" ? undefined : edit}
+    {edit && <ProviderForm localOnly={localOnly} ollamaConfigured={ollamaConfigured} provider={edit === "new" ? undefined : edit}
       discovered={edit === "new" ? [] : results[edit.id]?.models || []}
       close={() => setEdit(null)} saved={() => { setEdit(null); void refresh(); }} />}
     {deletion.dialog}

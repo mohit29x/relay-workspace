@@ -80,6 +80,7 @@ export function Workspace() {
   const [authError, setAuthError] = useState("");
   const [allowRegistration, setAllowRegistration] = useState(false);
   const [maxUploadMiB, setMaxUploadMiB] = useState(10);
+  const [ollamaConfigured, setOllamaConfigured] = useState(true);
   const [user, setUser] = useState<User | null>(null);
   const [theme, setThemeValue] = useState<Theme>("dark");
   const [page, setPage] = useState<PanelId>("chat");
@@ -122,9 +123,10 @@ export function Workspace() {
   const initialize = useCallback(async () => {
     setAuthError(""); setAuthReady(false);
     try {
-      const config = await api<{ allow_registration: boolean; max_upload_mib?: number }>("/auth/config");
+      const config = await api<{ allow_registration: boolean; max_upload_mib?: number; ollama_configured?: boolean }>("/auth/config");
       setAllowRegistration(config.allow_registration);
       setMaxUploadMiB(config.max_upload_mib ?? 10);
+      setOllamaConfigured(config.ollama_configured ?? true);
       try { signIn(await api<User>("/auth/me")); }
       catch (cause) { if (!(cause instanceof ApiError && cause.status === 401)) throw cause; }
     } catch (cause) { setAuthError(errorText(cause)); }
@@ -261,7 +263,8 @@ export function Workspace() {
       {workspaceError && <div className="workspace-error"><FormError value={workspaceError} />
         <Button size="sm" variant="secondary" onClick={() => void refresh()}>Refresh workspace</Button></div>}
       <div className="chat-container" hidden={page !== "chat"}>
-        <Chat user={user} threadId={thread?.id || null} project={chatProject} providers={providers}
+        <Chat user={user} threadId={thread?.id || null} project={chatProject}
+          providers={ollamaConfigured ? providers : providers.filter(({ kind }) => kind !== "ollama")}
           revision={revision} maxUploadMiB={maxUploadMiB} setThread={(item) => { setThread(item); rememberThread(item.id); }}
           deleted={() => { newChat(); void refresh(); }} refresh={updateWorkspace} setRunning={setRunning}
           openMenu={() => setMobile(true)} showProviders={() => navigate("providers")}
@@ -282,7 +285,8 @@ export function Workspace() {
           {page === "memories" && <MemoryPanel memories={memories} projects={projects} refresh={updateWorkspace} initialScope={scope} />}
           {page === "knowledge" && <KnowledgePanel documents={documents} projects={projects} refresh={updateWorkspace}
             initialScope={scope} maxUploadMiB={maxUploadMiB} />}
-          {page === "providers" && <ProvidersPanel providers={providers} localOnly={user.local_models_only} refresh={updateWorkspace} />}
+          {page === "providers" && <ProvidersPanel providers={providers} localOnly={user.local_models_only}
+            ollamaConfigured={ollamaConfigured} openChat={() => navigate("chat")} refresh={updateWorkspace} />}
           {page === "websites" && <WebsitesPanel running={running} transfer={(mode) => setTransfer({ mode })} />}
           {page === "usage" && <UsagePanel providers={providers} />}
           {page === "settings" && <SettingsPanel user={user} update={setUser} theme={theme} setTheme={setTheme} logout={logout} />}

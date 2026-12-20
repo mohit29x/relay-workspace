@@ -65,7 +65,8 @@ async def create_session(conn, request, response, user_id):
 @router.get("/config")
 async def auth_config(request: Request):
     settings = request.app.state.settings
-    return {"allow_registration": settings.allow_registration, "max_upload_mib": settings.max_upload_mib}
+    return {"allow_registration": settings.allow_registration, "max_upload_mib": settings.max_upload_mib,
+            "ollama_configured": bool(settings.ollama_base_url)}
 
 
 @router.post("/register", status_code=201)

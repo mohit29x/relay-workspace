@@ -398,6 +398,37 @@ def test_local_only_blocks_cloud_routing_and_checks():
     run(exercise())
 
 
+def test_unconfigured_ollama_skips_discovery_and_saved_connections():
+    def provider(_request):
+        pytest.fail("Unconfigured Ollama should never receive an upstream request.")
+
+    async def exercise():
+        settings = integration_settings()
+        app = create_app(settings, transport=httpx.MockTransport(provider))
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                assert response_json(await client.get("/api/auth/config"))["ollama_configured"]
+                await register(client, "Hosted Ollama")
+                payload = provider_payload("ollama", "local-model", 1)
+                saved = response_json(await client.post("/api/providers", json=payload), 201)
+                thread = response_json(await client.post("/api/conversations", json={}), 201)
+
+                app.state.settings = replace(settings, ollama_base_url=None)
+                assert not response_json(await client.get("/api/auth/config"))["ollama_configured"]
+                for response in (
+                    await client.post("/api/providers/ollama/models"),
+                    await client.post("/api/providers", json=payload),
+                    await client.post(f"/api/providers/{saved['id']}/check"),
+                ):
+                    assert "Use Browser AI" in response_json(response, 409)["detail"]
+                path = f"/api/conversations/{thread['id']}"
+                assert (await client.post(f"{path}/generate", json={"content": "Hello"})).status_code == 422
+                assert response_json(await client.get(path))["messages"] == []
+                assert (await client.post(f"{path}/browser", json={"content": "Hello"})).status_code == 201
+
+    run(exercise())
+
+
 def test_context_transfer_isolation_and_usage():
     settings = integration_settings()
     calls = []

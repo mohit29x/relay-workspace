@@ -345,12 +345,13 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
         thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data)
         providers = await many(conn, """
             SELECT * FROM providers WHERE user_id = %s AND enabled AND (NOT %s OR kind = 'ollama')
+                AND (%s OR kind <> 'ollama')
             ORDER BY priority, created_at
-        """, (user["id"], user["local_models_only"]))
+        """, (user["id"], user["local_models_only"], bool(state.settings.ollama_base_url)))
         if not providers:
-            detail = "Connect Ollama or choose Browser AI." if user["local_models_only"] else (
-                "Connect and enable an AI provider before sending a message."
-            )
+            detail = "Choose Browser AI or connect and enable an AI provider."
+            if user["local_models_only"]:
+                detail = "Connect Ollama or choose Browser AI." if state.settings.ollama_base_url else "Choose Browser AI."
             raise HTTPException(422, detail)
         project = await one(conn, "SELECT preferred_model FROM projects WHERE id = %s", (thread["project_id"],))
         candidates = options(providers, data, project["preferred_model"] if project else "",

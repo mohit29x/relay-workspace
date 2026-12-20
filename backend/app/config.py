@@ -11,7 +11,7 @@ class Settings:
     redis_url: str | None = None
     cookie_secure: bool = False
     origins: tuple[str, ...] = ("http://localhost:3000", "http://127.0.0.1:3000")
-    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_base_url: str | None = "http://127.0.0.1:11434"
     embedding_cache: str = ".local/embeddings"
     db_pool_size: int = 8
     allow_registration: bool = True
@@ -22,6 +22,7 @@ class Settings:
     @classmethod
     def from_env(cls):
         hosted = os.getenv("VERCEL") == "1"
+        ollama_url = os.getenv("OLLAMA_BASE_URL", "" if hosted else cls.ollama_base_url)
         return cls(
             database_url=os.getenv("DATABASE_URL") or make_conninfo(
                 host=os.environ["PGHOST"], dbname=os.environ["PGDATABASE"],
@@ -33,7 +34,7 @@ class Settings:
             origins=tuple(item.strip().rstrip("/") for item in os.getenv(
                 "WORKSPACE_ORIGINS", ",".join(cls.origins)
             ).split(",") if item.strip()),
-            ollama_base_url=os.getenv("OLLAMA_BASE_URL", cls.ollama_base_url).rstrip("/"),
+            ollama_base_url=(ollama_url or "").strip().rstrip("/") or None,
             embedding_cache=os.getenv("EMBEDDING_CACHE", "/tmp/relay-embeddings" if hosted else cls.embedding_cache),
             db_pool_size=int(os.getenv("DB_POOL_SIZE", 2 if hosted else cls.db_pool_size)),
             allow_registration=os.getenv("ALLOW_REGISTRATION", "true").lower() == "true",

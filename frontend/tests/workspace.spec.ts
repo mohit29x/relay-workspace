@@ -261,6 +261,27 @@ test("creates a project, saves and edits memory, previews knowledge, and switche
   await expect(page.getByRole("textbox", { name: "Message Relay" })).toBeVisible();
 });
 
+test("points users to Browser AI when the Relay server has no Ollama connection", async ({ page }) => {
+  await page.route("**/api/auth/config", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), ollama_configured: false } });
+  });
+  await register(page, "Hosted");
+  await page.getByRole("button", { name: "AI providers", exact: true }).click();
+  await expect(page.getByText("To use Ollama on your computer, open Relay locally.", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "Connect provider" }).first().click();
+  await expect(page.getByRole("combobox", { name: "Provider" }).getByRole("option", { name: "Ollama" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("checkbox", { name: /Local models only/ }).check();
+  await page.getByRole("button", { name: "Save settings" }).click();
+  await expect(page.getByText("Settings saved")).toBeVisible();
+  await page.getByRole("button", { name: "AI providers", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Connect provider" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Open chat" }).click();
+  await expect(page.getByRole("button", { name: "Use Browser AI" })).toBeVisible();
+});
+
 test("streams an Ollama response and keeps the conversation after reload", async ({ page }) => {
   const models = (process.env.TEST_OLLAMA_MODELS || process.env.TEST_OLLAMA_MODEL || "").split(",").filter(Boolean);
   test.skip(!models.length, "Set TEST_OLLAMA_MODEL or TEST_OLLAMA_MODELS to installed Ollama models.");
