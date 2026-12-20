@@ -157,6 +157,7 @@ class GenerateInput(TurnInput):
 
 class BrowserTurnInput(TurnInput):
     device: Literal["wasm", "webgpu"] = "wasm"
+    model: Literal["gemma-3-270m", "qwen3-0.6b"] = "gemma-3-270m"
 
 
 class BrowserReplyInput(Input):

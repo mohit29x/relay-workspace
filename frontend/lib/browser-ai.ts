@@ -1,9 +1,10 @@
 import { api, ApiError, type Message, type StreamEvent, type Turn } from "./api";
+import type { BrowserModelId } from "./browser-models";
 
 export type BrowserPrompt = { role: "system" | "user" | "assistant"; content: string };
 export type BrowserDevice = "wasm" | "webgpu";
 export type ModelRequest =
-  | { type: "load"; preferGpu: boolean }
+  | { type: "load"; preferGpu: boolean; model: BrowserModelId }
   | { type: "generate"; prompts: BrowserPrompt[]; maxOutputTokens: number };
 export type ModelEvent =
   | { type: "device"; device: BrowserDevice }
@@ -33,6 +34,8 @@ export class BrowserModel {
   private worker: Worker | null = null;
   private device: BrowserDevice | null = null;
   private preferGpu = true;
+
+  constructor(readonly id: BrowserModelId) {}
 
   get ready() { return this.device !== null; }
 
@@ -80,13 +83,13 @@ export class BrowserModel {
       if (event.type === "device") selected.device = event.device;
     };
     try {
-      await this.request({ type: "load", preferGpu: this.preferGpu }, signal, receive);
+      await this.request({ type: "load", preferGpu: this.preferGpu, model: this.id }, signal, receive);
     } catch (cause) {
       signal.throwIfAborted();
       if (selected.device !== "webgpu") throw cause;
       this.preferGpu = false;
       fallback();
-      await this.request({ type: "load", preferGpu: false }, signal, receive);
+      await this.request({ type: "load", preferGpu: false, model: this.id }, signal, receive);
     }
     this.device = selected.device;
     return this.device;
@@ -117,7 +120,7 @@ export async function generateInBrowser(
 ) {
   signal.throwIfAborted();
   const path = `/conversations/${threadId}/browser`;
-  const turn = await api<BrowserTurn>(path, "POST", { ...payload, device });
+  const turn = await api<BrowserTurn>(path, "POST", { ...payload, device, model: model.id });
   emit({ type: "start" });
   emit({ type: "route", provider: turn.provider, model: turn.model, fallback: false });
   if (turn.notice) emit({ type: "notice", message: turn.notice });

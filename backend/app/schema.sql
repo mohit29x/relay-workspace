@@ -77,10 +77,12 @@ CREATE TABLE IF NOT EXISTS browser_generations (
     id uuid PRIMARY KEY,
     conversation_id uuid NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     user_message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    model text NOT NULL DEFAULT 'Gemma 3 270M',
     input_tokens integer,
     sources jsonb NOT NULL DEFAULT '[]'::jsonb,
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'complete', 'stopped', 'interrupted'))
 );
+ALTER TABLE browser_generations ADD COLUMN IF NOT EXISTS model text NOT NULL DEFAULT 'Gemma 3 270M';
 CREATE INDEX IF NOT EXISTS browser_generations_conversation ON browser_generations(conversation_id);
 CREATE INDEX IF NOT EXISTS browser_generations_user_message ON browser_generations(user_message_id);
 

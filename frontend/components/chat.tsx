@@ -13,6 +13,7 @@ import {
   type Route, type StreamEvent, type Thread, type ThreadDetail, type Turn, type User,
 } from "@/lib/api";
 import { BrowserModel, generateInBrowser, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
+import { browserModels, defaultBrowserModel, isBrowserModelId, type BrowserModelId } from "@/lib/browser-models";
 import type { TransferKind } from "@/lib/external";
 import { Button } from "./ui/button";
 import { Textarea } from "./ui/input";
@@ -89,8 +90,13 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [route, setRoute] = useState<Route | null>(null);
   const [automatic, setAutomatic] = useState(user.auto_route);
   const browserPreference = `relay-browser-ai-${user.id}`;
-  const [browserSelected, setBrowserSelected] = useState(() =>
-    typeof window !== "undefined" && window.localStorage.getItem(browserPreference) === "true");
+  const [browserSelection, setBrowserSelection] = useState<BrowserModelId | null>(() => {
+    const stored = typeof window !== "undefined" ? window.localStorage.getItem(browserPreference) : null;
+    if (stored === "true") return defaultBrowserModel;
+    return isBrowserModelId(stored) ? stored : null;
+  });
+  const browserSelected = browserSelection !== null;
+  const browserInfo = browserModels[browserSelection ?? defaultBrowserModel];
   const [browserDevice, setBrowserDevice] = useState<BrowserDevice | null>(null);
   const [browserLoading, setBrowserLoading] = useState("");
   const [branching, setBranching] = useState(false);
@@ -186,14 +192,14 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     if (fileInput.current) fileInput.current.value = "";
   }
 
-  function prepareBrowserModel() {
+  function prepareBrowserModel(local: BrowserModel) {
     if (preparation.current) return preparation.current.promise;
-    const local = browserModel.current ??= new BrowserModel();
     const controller = new AbortController();
-    if (!local.ready) setBrowserLoading("Starting Gemma…");
+    const { name } = browserModels[local.id];
+    if (!local.ready) setBrowserLoading(`Starting ${name}…`);
     const promise = local.load(AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
-      (percent) => setBrowserLoading(percent < 100 ? `Loading Gemma… ${percent}%` : "Starting Gemma…"),
-      () => setBrowserLoading("Starting Gemma on the CPU…"),
+      (percent) => setBrowserLoading(percent < 100 ? `Loading ${name}… ${percent}%` : `Starting ${name}…`),
+      () => setBrowserLoading(`Starting ${name} on the CPU…`),
     ).then((device) => {
       controller.signal.throwIfAborted();
       setBrowserDevice(device);
@@ -208,28 +214,29 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     return promise;
   }
 
-  function preloadBrowserModel() {
+  function preloadBrowserModel(id: BrowserModelId) {
     if (supportsBrowserAI() && !working.current && !preparation.current && !browserModel.current?.ready) {
-      void prepareBrowserModel().catch((cause) => {
+      const local = browserModel.current ??= new BrowserModel(id);
+      void prepareBrowserModel(local).catch((cause) => {
         if (cause instanceof DOMException && cause.name === "AbortError") return;
         if (!working.current) setError(cause instanceof DOMException && cause.name === "TimeoutError"
-          ? "Gemma took too long to download or start. Try again." : errorText(cause));
+          ? `${browserModels[id].name} took too long to download or start. Try again.` : errorText(cause));
       });
     }
   }
 
-  function selectBrowserModel(enabled: boolean) {
-    setBrowserSelected(enabled);
-    window.localStorage.setItem(browserPreference, String(enabled));
+  function selectBrowserModel(id: BrowserModelId | null) {
+    if (working.current || id === browserSelection) return;
+    preparation.current?.controller.abort();
+    preparation.current = null;
+    browserModel.current?.close();
+    browserModel.current = null;
+    setBrowserSelection(id);
+    setBrowserDevice(null);
+    setBrowserLoading("");
+    window.localStorage.setItem(browserPreference, id ?? "false");
     setError("");
-    if (enabled) preloadBrowserModel();
-    else {
-      preparation.current?.controller.abort();
-      preparation.current = null;
-      browserModel.current?.close();
-      setBrowserDevice(null);
-      setBrowserLoading("");
-    }
+    if (id) preloadBrowserModel(id);
   }
 
   async function branch(messageId: string) {
@@ -259,7 +266,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       setError(browserSelected ? "This browser cannot run Browser AI." : "Choose Browser AI or enable an AI provider.");
       return;
     }
-    const local = browserSelected ? (browserModel.current ??= new BrowserModel()) : null;
+    const local = browserSelection ? (browserModel.current ??= new BrowserModel(browserSelection)) : null;
     const controller = local ? new AbortController() : null;
     browserAbort.current = controller;
     working.current = true; setBusy(true); setRunning(true); setError(""); setNotice(""); setLive(""); setRoute(null);
@@ -270,7 +277,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     let device: BrowserDevice | null = null;
     try {
       if (local && controller) {
-        device = await prepareBrowserModel();
+        device = await prepareBrowserModel(local);
         controller.signal.throwIfAborted();
       }
       let selectedThread = detail?.conversation;
@@ -330,7 +337,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       } else {
         setNotice("");
         setError(local && cause instanceof DOMException && cause.name === "TimeoutError"
-          ? "Gemma took too long to download or start. Try again."
+          ? `${browserModels[local.id].name} took too long to download or start. Try again.`
           : errorText(cause));
       }
     }
@@ -440,18 +447,19 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         {browserSelected && browserLoading && <div className="route-note" role="status">{browserLoading}</div>}
         {notice && <div className="route-note" role="status"><GitBranch size={15} />{notice}</div>}
         {!activeProviders.length && !browserSelected && <div className="provider-hint"><CircleHelp size={15} />
-          <button type="button" title="First use downloads about 325 MB" onClick={() => selectBrowserModel(true)}>Use Browser AI <ArrowRight size={14} /></button>
+          <button type="button" title={`First use downloads ${browserInfo.download}`}
+            onClick={() => selectBrowserModel(defaultBrowserModel)}>Use Browser AI <ArrowRight size={14} /></button>
           <button type="button" onClick={showProviders}>Connect a model</button>
           <button type="button" onClick={showWebsites}>Open AI websites</button></div>}
         {browserSelected && !busy && !messages.length && <div className="provider-hint"><Cpu size={15} />
-          {canSend ? "First use downloads about 325 MB." : "Browser AI is unavailable in this browser."}</div>}
+          {canSend ? `First use downloads ${browserInfo.download}.` : "Browser AI is unavailable in this browser."}</div>}
         <form className="composer" onSubmit={(event: FormEvent) => { event.preventDefault(); if (draft.trim() || pending.length) void run("send", draft.trim()); }}>
           <div className="composer-files">{pending.map((item, i) => <span className="attachment-chip" key={`${item.file.name}-${i}`}>
             <FileText size={14} />{item.file.name}<button type="button" aria-label={`Remove ${item.file.name}`} disabled={busy}
               onClick={() => setPending((current) => current.filter((_, index) => index !== i))}><X size={14} /></button></span>)}</div>
           <textarea ref={input} rows={1} aria-label="Message Relay" value={draft} maxLength={24000}
             placeholder="Message Relay…" disabled={loading || locked || branching} onChange={(event) => setDraft(event.target.value)}
-            onFocus={() => { if (browserSelected) preloadBrowserModel(); }}
+            onFocus={() => { if (browserSelection) preloadBrowserModel(browserSelection); }}
             onKeyDown={(event) => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
@@ -467,18 +475,24 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
               disabled={locked || loading || branching} onClick={() => setTemplatesOpen(true)}><FileText size={17} /></Button>
             <div className="composer-divider" />
             <details className="menu-popover model-popover">
-              <summary aria-label="Model and provider selection">{browserSelected ? <Cpu size={17} /> : <GitBranch size={17} />}
-                <span>{browserSelected ? (browserDevice ? `Browser AI · Ready (${browserDevice === "webgpu" ? "GPU" : "CPU"})`
-                  : browserLoading ? "Browser AI · Loading" : "Browser AI")
+              <summary aria-label="Model and provider selection" title={browserSelected ? `Browser AI · ${browserInfo.name}` : undefined}>
+                {browserSelected ? <Cpu size={17} /> : <GitBranch size={17} />}
+                <span>{browserSelected ? `${browserInfo.name}${browserDevice
+                  ? ` · Ready (${browserDevice === "webgpu" ? "GPU" : "CPU"})` : browserLoading ? " · Loading" : ""}`
                   : automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
               <div className="popover-content model-menu">
-                <label>Model source<select aria-label="Model source" className="field-input" value={browserSelected ? "browser" : "provider"}
-                  disabled={locked} onChange={(event) => selectBrowserModel(event.target.value === "browser")}>
+                <label>Model source<select aria-label="Model source" className="field-input" value={browserSelection ?? "provider"}
+                  disabled={locked} onChange={(event) => {
+                    const value = event.target.value;
+                    selectBrowserModel(isBrowserModelId(value) ? value : null);
+                  }}>
                   <option value="provider">Connected providers</option>
-                  <option value="browser">Browser AI · Gemma 3 270M</option>
+                  <optgroup label="Browser AI">
+                    {Object.entries(browserModels).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}
+                  </optgroup>
                 </select></label>
                 {browserSelected ? <small className="browser-model-hint">{canSend
-                  ? "Runs on this device without an API key. First use downloads about 325 MB."
+                  ? `Runs on this device without an API key. First use downloads ${browserInfo.download}.`
                   : "Update your browser to use Browser AI."}</small> : <>
                   <label className="settings-toggle"><span><strong>Automatic routing</strong><small>Use provider priority and availability</small></span>
                     <input type="checkbox" aria-label="Automatic routing" className="switch" checked={automatic} disabled={locked}

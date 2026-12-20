@@ -2,10 +2,9 @@
 
 import { env, pipeline, TextStreamer, type TextGenerationPipeline } from "@huggingface/transformers";
 import type { BrowserDevice, ModelEvent, ModelRequest } from "./browser-ai";
+import { browserModels, defaultBrowserModel } from "./browser-models";
 
 const worker = self as unknown as DedicatedWorkerGlobalScope;
-const modelId = "onnx-community/gemma-3-270m-it-ONNX";
-const revision = "2dbbfdb1b59bd034eb959428c6a7da9dd7ea27f0";
 
 env.allowLocalModels = false;
 function configureCpu() {
@@ -37,6 +36,7 @@ async function selectDevice(preferGpu: boolean): Promise<BrowserDevice> {
 }
 
 let generator: TextGenerationPipeline | undefined;
+let modelId = defaultBrowserModel;
 function send(event: ModelEvent) {
   worker.postMessage(event);
 }
@@ -44,13 +44,15 @@ function send(event: ModelEvent) {
 worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) => {
   try {
     if (data.type === "load") {
+      modelId = data.model;
+      const model = browserModels[modelId];
       const device = await selectDevice(data.preferGpu);
       send({ type: "device", device });
       if (device === "wasm") configureCpu();
-      const loaded = await pipeline("text-generation", modelId, {
+      const loaded = await pipeline("text-generation", model.repository, {
         device,
-        dtype: "q4",
-        revision,
+        dtype: modelId === "qwen3-0.6b" && device === "webgpu" ? "q4f16" : "q4",
+        revision: model.revision,
         progress_callback: (progress) => {
           if (progress.status === "progress" && progress.file.endsWith(".onnx_data")) {
             send({ type: "progress", percent: Math.max(0, Math.min(100, Math.round(progress.progress))) });
@@ -68,6 +70,7 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
     await generator(data.prompts, {
       max_new_tokens: data.maxOutputTokens,
       do_sample: false,
+      ...(modelId === "qwen3-0.6b" && { tokenizer_encode_kwargs: { enable_thinking: false } }),
       streamer: new TextStreamer(generator.tokenizer, {
         skip_prompt: true,
         skip_special_tokens: true,
@@ -77,8 +80,9 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
     send({ type: "done" });
   } catch (error) {
     console.error("Browser AI", error);
+    const { name } = browserModels[modelId];
     send({ type: "error", message: data.type === "load"
-      ? "The browser could not load Gemma. Check the connection and available browser storage, then try again."
-      : "Gemma could not generate a response in this browser." });
+      ? `The browser could not load ${name}. Check the connection and available browser storage, then try again.`
+      : `${name} could not generate a response in this browser.` });
   }
 });

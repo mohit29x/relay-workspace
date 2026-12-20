@@ -23,7 +23,7 @@ from .workspace import require_thread
 router = APIRouter(prefix="/api/conversations")
 logger = logging.getLogger(__name__)
 BROWSER_PROVIDER = "Browser AI"
-BROWSER_MODEL = "Gemma 3 270M"
+BROWSER_MODELS = {"gemma-3-270m": "Gemma 3 270M", "qwen3-0.6b": "Qwen3 0.6B"}
 REPLY_COLUMNS = "id, role, content, provider, model, status, sources, created_at"
 
 
@@ -367,15 +367,16 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
 @router.post("/{thread_id}/browser", status_code=201)
 async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Request, user=Depends(current_user)):
     state = request.app.state
+    model = BROWSER_MODELS[data.model]
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
     async with state.db.connection() as conn:
         thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data)
         generation_id = thread["generation_id"]
         await conn.execute("""
-            INSERT INTO browser_generations (id, conversation_id, user_message_id)
-            VALUES (%s, %s, %s)
-        """, (generation_id, thread_id, message["id"]))
+            INSERT INTO browser_generations (id, conversation_id, user_message_id, model)
+            VALUES (%s, %s, %s, %s)
+        """, (generation_id, thread_id, message["id"], model))
     try:
         transfer = await build_transfer(state, user, thread, recent, doc_ids)
         instruction = ""
@@ -405,7 +406,7 @@ async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Reques
     if context.shortened:
         detail = "The latest message was shortened to fit the browser model’s context window."
         notice = f"{notice} {detail}" if notice else detail
-    return {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": BROWSER_MODEL,
+    return {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": model,
             "system": context.system.strip(), "messages": context.messages, "notice": notice,
             "max_output_tokens": max_output}
 
@@ -416,11 +417,11 @@ async def save_browser_reply(conn, thread, run, status, content):
         INSERT INTO usage_events (id, user_id, conversation_id, provider, model, status,
             latency_ms, input_tokens, output_tokens, tokens_estimated, estimated_cost, fallback)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, 0, false)
-    """, (uuid4(), thread["user_id"], thread["id"], BROWSER_PROVIDER, BROWSER_MODEL,
+    """, (uuid4(), thread["user_id"], thread["id"], BROWSER_PROVIDER, run["model"],
           status, latency, run["input_tokens"] or 0, tokens(content)))
     await conn.execute("UPDATE browser_generations SET status = %s, sources = '[]'::jsonb WHERE id = %s",
                        (status, run["id"]))
-    return await save_reply(conn, thread["id"], run["id"], content, BROWSER_PROVIDER, BROWSER_MODEL,
+    return await save_reply(conn, thread["id"], run["id"], content, BROWSER_PROVIDER, run["model"],
                             status, run["sources"])
 
 

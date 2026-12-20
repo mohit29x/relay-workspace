@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from psycopg.types.json import Jsonb
 from uuid import UUID, uuid4
 
-from .adapters import ProviderError, make_adapter
+from .adapters import Ollama, ProviderError, make_adapter
 from .auth import current_user
 from .db import many, one
 from .models import ProviderInput
@@ -21,6 +21,18 @@ async def list_providers(request: Request, user=Depends(current_user)):
     async with request.app.state.db.connection() as conn:
         return await many(conn, f"SELECT {PUBLIC} FROM providers WHERE user_id = %s ORDER BY priority, created_at",
                           (user["id"],))
+
+
+@router.post("/ollama/models")
+async def discover_ollama_models(request: Request, user=Depends(current_user)):
+    state = request.app.state
+    if not await state.limits.take(f"provider-check:{user['id']}", 15):
+        raise HTTPException(429, "Try checking connections again in a minute.")
+    try:
+        models = await Ollama(state.http, None, state.settings.ollama_base_url).check()
+    except (ProviderError, httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise HTTPException(502, "Ollama is unavailable to this Relay server. Start Ollama and try again.") from exc
+    return {"models": models}
 
 
 def encrypted_key(request, data, existing=None):

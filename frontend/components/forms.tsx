@@ -98,8 +98,29 @@ export function ProviderForm({ provider, localOnly, discovered, close, saved }:
   const [name, setName] = useState(provider?.name || providerNames[kind]);
   const kinds = localOnly && !provider ? [["ollama", providerNames.ollama]] : Object.entries(providerNames);
   const [models, setModels] = useState<Model[]>(provider?.models || [blankModel()]);
+  const [detecting, setDetecting] = useState(false);
+  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [discoveryError, setDiscoveryError] = useState("");
   function changeModel(index: number, patch: Partial<Model>) {
     setModels((old) => old.map((model, i) => i === index ? { ...model, ...patch } : model));
+  }
+  async function detectModels() {
+    setDetecting(true);
+    setDiscoveryError("");
+    try {
+      const { models: installed } = await api<{ models: string[] }>("/providers/ollama/models", "POST");
+      const ids = installed.filter((id) => /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,149}$/.test(id));
+      setOllamaModels(ids);
+      if (!ids.length) { setDiscoveryError("Install a model in Ollama and try again."); return; }
+      setModels((current) => {
+        const configured = current.filter((model) => model.id);
+        const additions = [...new Set(ids)].filter((id) => !configured.some((model) => model.id === id));
+        return [...configured, ...additions.map((id) => ({
+          ...blankModel(), id, context_window: 4096, max_output: 1024,
+        }))].slice(0, 30);
+      });
+    } catch (cause) { setDiscoveryError(errorText(cause)); }
+    finally { setDetecting(false); }
   }
   return <FormDialog title={provider ? "Edit AI provider" : "Connect an AI provider"} wide close={close}
     description="Add models to this connection and choose its place in automatic routing."
@@ -114,7 +135,7 @@ export function ProviderForm({ provider, localOnly, discovered, close, saved }:
       saved();
     }}>
     <div className="form-grid">
-      <label>Provider<select aria-label="Provider" className="field-input" value={kind} onChange={(event) => {
+      <label>Provider<select aria-label="Provider" className="field-input" value={kind} disabled={detecting} onChange={(event) => {
         const next = event.target.value as ProviderKind;
         if (name === providerNames[kind]) setName(providerNames[next]);
         setKind(next);
@@ -134,6 +155,11 @@ export function ProviderForm({ provider, localOnly, discovered, close, saved }:
     <div className="subsection-head"><h3>Models</h3>
       <Button type="button" size="sm" variant="secondary" disabled={models.length >= 30}
         onClick={() => setModels([...models, blankModel()])}><Plus size={15} />Add model</Button></div>
+    {kind === "ollama" && <>
+      <Button type="button" size="sm" variant="secondary" disabled={detecting || models.length >= 30}
+        onClick={() => void detectModels()}>{detecting ? "Looking for models…" : "Add installed Ollama models"}</Button>
+      <FormError value={discoveryError} />
+    </>}
     {models.map((model, index) => <fieldset className="model-fields" key={index}>
       <div className="model-id-row"><label>Model ID<Input value={model.id} list="discovered-models" maxLength={150} required
         placeholder={examples[kind]} onChange={(event) => changeModel(index, { id: event.target.value })} /></label>
@@ -152,7 +178,8 @@ export function ProviderForm({ provider, localOnly, discovered, close, saved }:
         </>}
       </div>
     </fieldset>)}
-    <datalist id="discovered-models">{discovered.map((id) => <option key={id} value={id} />)}</datalist>
+    <datalist id="discovered-models">{[...new Set(kind === "ollama" ? [...discovered, ...ollamaModels] : discovered)]
+      .map((id) => <option key={id} value={id} />)}</datalist>
   </FormDialog>;
 }
 

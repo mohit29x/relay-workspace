@@ -50,9 +50,10 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
         window.addEventListener("relay-test-model-ready", this.ready);
       }
       private emit(data: unknown) { this.dispatchEvent(new MessageEvent("message", { data })); }
-      postMessage(message: { type: string }) {
+      postMessage(message: { type: string; model: string }) {
         if (message.type === "load") {
           document.documentElement.dataset.modelLoads = String(Number(document.documentElement.dataset.modelLoads || 0) + 1);
+          document.documentElement.dataset.loadedModel = message.model;
           this.emit({ type: "device", device: "wasm" });
           this.emit({ type: "progress", percent: 25 });
         } else {
@@ -76,6 +77,21 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await expect(picker).toContainText("Ready");
   await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("Preloaded reply.");
   await expect(page.locator("html")).toHaveAttribute("data-model-loads", "1");
+  await picker.click();
+  const source = page.getByRole("combobox", { name: "Model source" });
+  await source.selectOption("qwen3-0.6b");
+  await expect(picker).toContainText("Qwen3 0.6B · Loading");
+  await expect(page.locator("html")).toHaveAttribute("data-loaded-model", "qwen3-0.6b");
+  await page.getByRole("textbox", { name: "Message Relay" }).fill("Try the second model.");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event("relay-test-model-ready")));
+  const response = page.getByRole("article", { name: "Assistant response" }).last();
+  await expect(response).toContainText("Qwen3 0.6B");
+  await expect(response).toContainText("Preloaded reply.");
+  await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
+  await page.reload();
+  await expect(response).toContainText("Qwen3 0.6B");
+  await expect(picker).toContainText("Qwen3 0.6B");
 });
 
 test("hands off to a saved website and imports into the originating chat", async ({ page, context }) => {
@@ -246,8 +262,8 @@ test("creates a project, saves and edits memory, previews knowledge, and switche
 });
 
 test("streams an Ollama response and keeps the conversation after reload", async ({ page }) => {
-  const model = process.env.TEST_OLLAMA_MODEL;
-  test.skip(!model, "Set TEST_OLLAMA_MODEL to a model installed on the running workspace’s Ollama server.");
+  const models = (process.env.TEST_OLLAMA_MODELS || process.env.TEST_OLLAMA_MODEL || "").split(",").filter(Boolean);
+  test.skip(!models.length, "Set TEST_OLLAMA_MODEL or TEST_OLLAMA_MODELS to installed Ollama models.");
   await register(page, "Avery");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("checkbox", { name: /Local models only/ }).check();
@@ -256,21 +272,29 @@ test("streams an Ollama response and keeps the conversation after reload", async
   await page.getByRole("button", { name: "AI providers", exact: true }).click();
   await page.getByRole("button", { name: "Connect provider" }).first().click();
   await expect(page.getByLabel("Provider", { exact: true })).toHaveValue("ollama");
-  await page.getByLabel("Model ID", { exact: true }).fill(model!);
-  await page.getByLabel("Context window", { exact: true }).fill("4096");
-  await page.getByLabel("Max output tokens", { exact: true }).fill("128");
+  await page.getByRole("button", { name: "Add installed Ollama models" }).click();
+  await expect.poll(() => page.getByLabel("Model ID", { exact: true }).evaluateAll((inputs) =>
+    inputs.map((input) => (input as HTMLInputElement).value))).toEqual(expect.arrayContaining(models));
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await page.getByRole("button", { name: "Check connection" }).click();
   await expect(page.getByText(/Connection verified/)).toBeVisible();
   await page.getByRole("button", { name: "New chat", exact: true }).click();
-  await page.getByRole("textbox", { name: "Message Relay" }).fill("Say hello in one short sentence.");
-  await page.getByRole("button", { name: "Send message" }).click();
-  const reply = page.getByRole("article", { name: "Assistant response" });
-  await expect(reply).toBeVisible({ timeout: 60_000 });
-  await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible({ timeout: 60_000 });
-  await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+  const picker = page.getByLabel("Model and provider selection");
+  const replies = page.getByRole("article", { name: "Assistant response" });
+  for (const [index, model] of models.entries()) {
+    await picker.click();
+    await page.getByRole("checkbox", { name: "Automatic routing" }).uncheck();
+    await page.getByRole("combobox", { name: "Model", exact: true }).selectOption(model);
+    await picker.click();
+    await page.getByRole("textbox", { name: "Message Relay" }).fill("Say hello in one short sentence.");
+    await page.getByRole("button", { name: "Send message" }).click();
+    const reply = replies.nth(index);
+    await expect(reply.getByText(model, { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole("button", { name: "Stop generation" })).toHaveCount(0, { timeout: 60_000 });
+    await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+  }
   await page.reload();
-  await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+  await expect(replies).toHaveCount(models.length);
   await page.keyboard.press("Control+k");
   const search = page.getByRole("dialog", { name: "Search conversations" });
   await search.getByRole("textbox", { name: "Search conversations" }).fill("one short sentence");
@@ -278,7 +302,9 @@ test("streams an Ollama response and keeps the conversation after reload", async
   await expect(search).not.toBeVisible();
   await page.getByRole("button", { name: "Usage dashboard" }).click();
   await expect(page.getByRole("heading", { name: "Usage by model" })).toBeVisible();
-  await expect(page.getByRole("cell", { name: new RegExp(model!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) }).first()).toBeVisible();
+  for (const model of models) {
+    await expect(page.getByRole("cell").filter({ has: page.getByText(model, { exact: true }) }).first()).toBeVisible();
+  }
 });
 
 test("opens saved websites and transfers context without a connected provider", async ({ page, context }) => {
@@ -342,15 +368,21 @@ test("opens saved websites and transfers context without a connected provider", 
   await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("The release is ready for review.");
 });
 
-test("runs Gemma in the browser without a configured provider", async ({ page }) => {
+test("runs a browser model without a configured provider", async ({ page }) => {
   test.skip(process.env.TEST_BROWSER_AI !== "1", "Set TEST_BROWSER_AI=1 to download and run the browser model.");
   test.setTimeout(660_000);
+  const model = process.env.TEST_BROWSER_AI_MODEL === "qwen3-0.6b"
+    ? { id: "qwen3-0.6b", name: "Qwen3 0.6B" }
+    : { id: "gemma-3-270m", name: "Gemma 3 270M" };
   const expectedDevice = process.env.TEST_BROWSER_AI_DEVICE;
   if (expectedDevice === "wasm") {
     await page.route("**/ort-wasm-simd-threaded.asyncify.*", (route) => route.abort());
   }
   await register(page, "Jordan");
-  await page.getByRole("button", { name: "Use Browser AI" }).click();
+  const picker = page.getByLabel("Model and provider selection");
+  await picker.click();
+  await page.getByRole("combobox", { name: "Model source" }).selectOption(model.id);
+  await picker.click();
   await page.getByRole("textbox", { name: "Message Relay" }).fill("Reply with just the word hello.");
   const error = page.locator(".form-error");
   const browserTurn = page.waitForResponse((response) =>
@@ -360,6 +392,7 @@ test("runs Gemma in the browser without a configured provider", async ({ page })
     throw new Error(await error.innerText());
   })]);
   expect(prepared.status()).toBe(201);
+  expect(prepared.request().postDataJSON().model).toBe(model.id);
   const device = prepared.request().postDataJSON().device;
   expect(["wasm", "webgpu"]).toContain(device);
   if (expectedDevice) expect(device).toBe(expectedDevice);
@@ -369,13 +402,13 @@ test("runs Gemma in the browser without a configured provider", async ({ page })
   const regeneration = page.getByRole("button", { name: "Regenerate response" });
   await expect(regeneration.or(error).first()).toBeVisible({ timeout: 395_000 });
   await expect(error).toHaveCount(0);
-  await expect(reply.getByText("Gemma 3 270M", { exact: true })).toBeVisible();
+  await expect(reply.getByText(model.name, { exact: true })).toBeVisible();
   await expect(reply.locator(".markdown-content")).not.toBeEmpty();
   await expect(page.getByLabel("Model and provider selection")).toContainText(device === "webgpu" ? "GPU" : "CPU");
 
   await page.reload();
   await expect(reply.locator(".markdown-content")).not.toBeEmpty();
-  await expect(page.getByLabel("Model and provider selection")).toContainText("Browser AI");
+  await expect(picker).toContainText(model.name);
   await page.getByRole("button", { name: "Usage dashboard" }).click();
-  await expect(page.getByRole("cell", { name: /Gemma 3 270M/ }).first()).toBeVisible();
+  await expect(page.getByRole("cell").filter({ has: page.getByText(model.name, { exact: true }) }).first()).toBeVisible();
 });

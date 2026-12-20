@@ -371,6 +371,7 @@ def test_local_only_blocks_cloud_routing_and_checks():
         app = create_app(integration_settings(), transport=httpx.MockTransport(provider))
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN, headers=HEADERS) as client:
+                assert (await client.post("/api/providers/ollama/models")).status_code == 401
                 user = await register(client, "Local-only user")
                 cloud = response_json(await client.post("/api/providers", json=provider_payload("openai", "cloud-model", 1)), 201)
                 preferences = {key: user[key] for key in ("name", "memory_enabled", "learn_memories", "auto_route", "allow_fallback")}
@@ -383,6 +384,7 @@ def test_local_only_blocks_cloud_routing_and_checks():
                 assert (await client.post(f"{path}/generate", json={"content": "Hello"})).status_code == 422
                 assert response_json(await client.get(path))["messages"] == []
 
+                assert response_json(await client.post("/api/providers/ollama/models")) == {"models": ["local-model"]}
                 local = response_json(await client.post("/api/providers", json=provider_payload("ollama", "local-model", 2)), 201)
                 assert response_json(await client.post(f"/api/providers/{local['id']}/check"))["ok"]
                 manual = await client.post(f"{path}/generate", json={
@@ -391,7 +393,7 @@ def test_local_only_blocks_cloud_routing_and_checks():
                 assert manual.status_code == 422
                 automatic = await client.post(f"{path}/generate", json={"content": "Hello"})
                 assert automatic.status_code == 200 and "Local reply." in automatic.text
-                assert calls == ["/api/tags", "/api/chat"]
+                assert calls == ["/api/tags", "/api/tags", "/api/chat"]
 
     run(exercise())
 
@@ -570,9 +572,11 @@ def test_browser_turns_transfer_context_and_save_once():
                 ), 201)
                 payload = {"content": "Remember that the library reopens on Tuesday.", "document_ids": [document["id"]]}
                 assert (await owner.post(f"{path}/generate", json=payload)).status_code == 422
+                assert (await owner.post(f"{path}/browser", json={**payload, "model": "unknown"})).status_code == 422
                 assert response_json(await owner.get(path))["messages"] == []
 
                 turn = response_json(await owner.post(f"{path}/browser", json=payload), 201)
+                assert turn["model"] == "Gemma 3 270M"
                 assert turn["max_output_tokens"] == 512
                 assert "Use the library release notes" in turn["system"] and "reopens on Tuesday" in turn["system"]
                 assert turn["messages"][-1] == {"role": "user", "content": payload["content"]}
@@ -604,13 +608,17 @@ def test_browser_turns_transfer_context_and_save_once():
 
                 edited = response_json(await owner.post(f"{path}/browser", json={
                     "action": "edit", "message_id": chat["messages"][-1]["id"], "content": long_prompt,
+                    "model": "qwen3-0.6b",
                 }), 201)
+                assert edited["model"] == "Qwen3 0.6B"
                 assert len(edited["messages"][-1]["content"]) < len(long_prompt)
                 assert "shortened" in edited["notice"]
                 partial = response_json(await owner.put(f"{path}/browser/{edited['generation_id']}", json={
                     "status": "stopped", "content": "The library",
                 }))["message"]
                 assert partial["content"] == "The library" and partial["status"] == "stopped"
+                assert partial["model"] == "Qwen3 0.6B"
+                assert response_json(await owner.get(path))["messages"][-1]["model"] == "Qwen3 0.6B"
                 totals = response_json(await owner.get("/api/usage"))["totals"]
                 assert totals["requests"] == 3 and totals["estimated_cost"] == 0
 
