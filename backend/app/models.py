@@ -157,7 +157,17 @@ class GenerateInput(TurnInput):
 
 class BrowserTurnInput(TurnInput):
     device: Literal["wasm", "webgpu"] = "wasm"
-    model: Literal["gemma-3-270m", "qwen3-0.6b"] = "gemma-3-270m"
+    model: Literal["gemma-3-270m", "qwen3-0.6b", "qwen2.5-1.5b", "qwen2.5-coder-1.5b"] = "gemma-3-270m"
+
+    @property
+    def requires_webgpu(self) -> bool:
+        return self.model in ("qwen2.5-1.5b", "qwen2.5-coder-1.5b")
+
+    @model_validator(mode="after")
+    def validate_browser_device(self):
+        if self.device != "webgpu" and self.requires_webgpu:
+            raise ValueError("This browser model requires WebGPU.")
+        return self
 
 
 class BrowserReplyInput(Input):

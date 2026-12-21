@@ -1,5 +1,5 @@
 import { api, ApiError, type Message, type StreamEvent, type Turn } from "./api";
-import type { BrowserModelId } from "./browser-models";
+import { browserModels, type BrowserModelId } from "./browser-models";
 
 export type BrowserPrompt = { role: "system" | "user" | "assistant"; content: string };
 export type BrowserDevice = "wasm" | "webgpu";
@@ -86,7 +86,7 @@ export class BrowserModel {
       await this.request({ type: "load", preferGpu: this.preferGpu, model: this.id }, signal, receive);
     } catch (cause) {
       signal.throwIfAborted();
-      if (selected.device !== "webgpu") throw cause;
+      if (selected.device !== "webgpu" || browserModels[this.id].gpuOnly) throw cause;
       this.preferGpu = false;
       fallback();
       await this.request({ type: "load", preferGpu: false, model: this.id }, signal, receive);
@@ -102,7 +102,7 @@ export class BrowserModel {
         if (event.type === "delta") delta(event.text);
       });
     } catch (cause) {
-      if (device === "webgpu" && !signal.aborted) this.preferGpu = false;
+      if (device === "webgpu" && !signal.aborted && !browserModels[this.id].gpuOnly) this.preferGpu = false;
       throw cause;
     }
   }

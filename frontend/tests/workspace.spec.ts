@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
+import { browserModels, defaultBrowserModel, isBrowserModelId } from "../lib/browser-models";
 
 async function register(page: Page, name: string) {
   await page.goto("/");
@@ -54,7 +55,7 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
         if (message.type === "load") {
           document.documentElement.dataset.modelLoads = String(Number(document.documentElement.dataset.modelLoads || 0) + 1);
           document.documentElement.dataset.loadedModel = message.model;
-          this.emit({ type: "device", device: "wasm" });
+          this.emit({ type: "device", device: message.model.startsWith("qwen2.5") ? "webgpu" : "wasm" });
           this.emit({ type: "progress", percent: 25 });
         } else {
           this.emit({ type: "delta", text: "Preloaded reply." });
@@ -89,9 +90,21 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await expect(response).toContainText("Qwen3 0.6B");
   await expect(response).toContainText("Preloaded reply.");
   await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
+  for (const [id, label] of [["qwen2.5-1.5b", "Qwen2.5 1.5B"], ["qwen2.5-coder-1.5b", "Qwen2.5 Coder 1.5B"]]) {
+    if (!(await source.isVisible())) await picker.click();
+    await expect(source.getByRole("option", { name: `${label} (WebGPU)` })).toHaveAttribute("value", id);
+    await source.selectOption(id);
+    await expect(page.locator("html")).toHaveAttribute("data-loaded-model", id);
+    await page.getByRole("textbox", { name: "Message Relay" }).fill(`Try ${label}.`);
+    await page.getByRole("button", { name: "Send message" }).click();
+    await page.evaluate(() => window.dispatchEvent(new Event("relay-test-model-ready")));
+    await expect(response).toContainText(label);
+    await expect(response).toContainText("Preloaded reply.");
+    await expect(page.getByRole("button", { name: "Stop generation" })).toHaveCount(0);
+  }
   await page.reload();
-  await expect(response).toContainText("Qwen3 0.6B");
-  await expect(picker).toContainText("Qwen3 0.6B");
+  await expect(response).toContainText("Qwen2.5 Coder 1.5B");
+  await expect(picker).toContainText("Qwen2.5 Coder 1.5B");
 });
 
 test("hands off to a saved website and imports into the originating chat", async ({ page, context }) => {
@@ -391,29 +404,32 @@ test("opens saved websites and transfers context without a connected provider", 
 
 test("runs a browser model without a configured provider", async ({ page }) => {
   test.skip(process.env.TEST_BROWSER_AI !== "1", "Set TEST_BROWSER_AI=1 to download and run the browser model.");
-  test.setTimeout(660_000);
-  const model = process.env.TEST_BROWSER_AI_MODEL === "qwen3-0.6b"
-    ? { id: "qwen3-0.6b", name: "Qwen3 0.6B" }
-    : { id: "gemma-3-270m", name: "Gemma 3 270M" };
-  const expectedDevice = process.env.TEST_BROWSER_AI_DEVICE;
+  const selection = process.env.TEST_BROWSER_AI_MODEL ?? null;
+  const id = isBrowserModelId(selection) ? selection : defaultBrowserModel;
+  const model = browserModels[id];
+  const loadTimeout = model.gpuOnly ? 3_615_000 : 615_000;
+  test.setTimeout(loadTimeout + 300_000);
+  const expectedDevice = model.gpuOnly ? "webgpu" : process.env.TEST_BROWSER_AI_DEVICE;
   if (expectedDevice === "wasm") {
     await page.route("**/ort-wasm-simd-threaded.asyncify.*", (route) => route.abort());
   }
   await register(page, "Jordan");
   const picker = page.getByLabel("Model and provider selection");
   await picker.click();
-  await page.getByRole("combobox", { name: "Model source" }).selectOption(model.id);
+  await page.getByRole("combobox", { name: "Model source" }).selectOption(id);
   await picker.click();
-  await page.getByRole("textbox", { name: "Message Relay" }).fill("Reply with just the word hello.");
+  const coder = id === "qwen2.5-coder-1.5b";
+  await page.getByRole("textbox", { name: "Message Relay" }).fill(coder
+    ? "Return only a one-line JavaScript expression that adds 2 and 3." : "Reply with just the word hello.");
   const error = page.locator(".form-error");
   const browserTurn = page.waitForResponse((response) =>
-    response.request().method() === "POST" && response.url().endsWith("/browser"), { timeout: 615_000 });
+    response.request().method() === "POST" && response.url().endsWith("/browser"), { timeout: loadTimeout });
   await page.getByRole("button", { name: "Send message" }).click();
-  const prepared = await Promise.race([browserTurn, error.waitFor({ timeout: 615_000 }).then(async () => {
+  const prepared = await Promise.race([browserTurn, error.waitFor({ timeout: loadTimeout }).then(async () => {
     throw new Error(await error.innerText());
   })]);
   expect(prepared.status()).toBe(201);
-  expect(prepared.request().postDataJSON().model).toBe(model.id);
+  expect(prepared.request().postDataJSON().model).toBe(id);
   const device = prepared.request().postDataJSON().device;
   expect(["wasm", "webgpu"]).toContain(device);
   if (expectedDevice) expect(device).toBe(expectedDevice);
@@ -424,7 +440,9 @@ test("runs a browser model without a configured provider", async ({ page }) => {
   await expect(regeneration.or(error).first()).toBeVisible({ timeout: 395_000 });
   await expect(error).toHaveCount(0);
   await expect(reply.getByText(model.name, { exact: true })).toBeVisible();
-  await expect(reply.locator(".markdown-content")).not.toBeEmpty();
+  const text = reply.locator(".markdown-content");
+  if (model.gpuOnly) await expect(text).toContainText(coder ? /2\s*\+\s*3/ : /\bhello\b/i);
+  else await expect(text).not.toBeEmpty();
   await expect(page.getByLabel("Model and provider selection")).toContainText(device === "webgpu" ? "GPU" : "CPU");
 
   await page.reload();

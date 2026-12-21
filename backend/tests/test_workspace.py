@@ -653,6 +653,19 @@ def test_browser_turns_transfer_context_and_save_once():
                 totals = response_json(await owner.get("/api/usage"))["totals"]
                 assert totals["requests"] == 3 and totals["estimated_cost"] == 0
 
+                models = {"qwen2.5-1.5b": "Qwen2.5 1.5B", "qwen2.5-coder-1.5b": "Qwen2.5 Coder 1.5B"}
+                for model, label in models.items():
+                    selection = {"content": "Try this model.", "model": model}
+                    assert (await owner.post(f"{path}/browser", json=selection)).status_code == 422
+                    prepared = response_json(await owner.post(f"{path}/browser", json={
+                        **selection, "device": "webgpu",
+                    }), 201)
+                    assert (prepared["model"], prepared["max_output_tokens"]) == (label, 1024)
+                    saved = response_json(await owner.put(f"{path}/browser/{prepared['generation_id']}", json=result))
+                    assert saved["message"]["model"] == label
+                replies = response_json(await owner.get(path))["messages"]
+                assert [reply["model"] for reply in replies if reply["role"] == "assistant"][-2:] == list(models.values())
+
     run(exercise())
 
 

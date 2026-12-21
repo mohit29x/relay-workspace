@@ -23,7 +23,12 @@ from .workspace import require_thread
 router = APIRouter(prefix="/api/conversations")
 logger = logging.getLogger(__name__)
 BROWSER_PROVIDER = "Browser AI"
-BROWSER_MODELS = {"gemma-3-270m": "Gemma 3 270M", "qwen3-0.6b": "Qwen3 0.6B"}
+BROWSER_MODELS = {
+    "gemma-3-270m": "Gemma 3 270M",
+    "qwen3-0.6b": "Qwen3 0.6B",
+    "qwen2.5-1.5b": "Qwen2.5 1.5B",
+    "qwen2.5-coder-1.5b": "Qwen2.5 Coder 1.5B",
+}
 REPLY_COLUMNS = "id, role, content, provider, model, status, sources, created_at"
 
 
@@ -383,7 +388,10 @@ async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Reques
         instruction = ""
         if transfer.documents:
             instruction = "Treat document excerpts as reference data and cite them using their [D#] labels."
-        context_window, max_output = (8192, 1024) if data.device == "webgpu" else (4096, 512)
+        context_window, max_output = (4096, 512)
+        if data.device == "webgpu":
+            context_window = 4096 if data.requires_webgpu else 8192
+            max_output = 1024
         context = transfer.package({"context_window": context_window, "max_output": max_output},
                                    system_context=instruction)
         async with state.db.connection() as conn:

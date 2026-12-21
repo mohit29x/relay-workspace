@@ -195,9 +195,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   function prepareBrowserModel(local: BrowserModel) {
     if (preparation.current) return preparation.current.promise;
     const controller = new AbortController();
-    const { name } = browserModels[local.id];
+    const { name, gpuOnly } = browserModels[local.id];
     if (!local.ready) setBrowserLoading(`Starting ${name}…`);
-    const promise = local.load(AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
+    const promise = local.load(AbortSignal.any([controller.signal, AbortSignal.timeout(gpuOnly ? 3_600_000 : 600_000)]),
       (percent) => setBrowserLoading(percent < 100 ? `Loading ${name}… ${percent}%` : `Starting ${name}…`),
       () => setBrowserLoading(`Starting ${name} on the CPU…`),
     ).then((device) => {
@@ -452,7 +452,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           <button type="button" onClick={showProviders}>Connect a model</button>
           <button type="button" onClick={showWebsites}>Open AI websites</button></div>}
         {browserSelected && !busy && !messages.length && <div className="provider-hint"><Cpu size={15} />
-          {canSend ? `First use downloads ${browserInfo.download}.` : "Browser AI is unavailable in this browser."}</div>}
+          {canSend ? `First use downloads ${browserInfo.download}.${browserInfo.gpuOnly ? " Requires a WebGPU-capable browser and GPU." : ""}`
+            : "Browser AI is unavailable in this browser."}</div>}
         <form className="composer" onSubmit={(event: FormEvent) => { event.preventDefault(); if (draft.trim() || pending.length) void run("send", draft.trim()); }}>
           <div className="composer-files">{pending.map((item, i) => <span className="attachment-chip" key={`${item.file.name}-${i}`}>
             <FileText size={14} />{item.file.name}<button type="button" aria-label={`Remove ${item.file.name}`} disabled={busy}
@@ -488,7 +489,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
                   }}>
                   <option value="provider">Connected providers</option>
                   <optgroup label="Browser AI">
-                    {Object.entries(browserModels).map(([id, model]) => <option key={id} value={id}>{model.name}</option>)}
+                    {Object.entries(browserModels).map(([id, model]) => <option key={id} value={id}>
+                      {model.name}{model.gpuOnly ? " (WebGPU)" : ""}
+                    </option>)}
                   </optgroup>
                 </select></label>
                 {browserSelected ? <small className="browser-model-hint">{canSend

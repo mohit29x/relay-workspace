@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-import { env, pipeline, TextStreamer, type TextGenerationPipeline } from "@huggingface/transformers";
+import { env, pipeline, TextStreamer } from "@huggingface/transformers";
 import type { BrowserDevice, ModelEvent, ModelRequest } from "./browser-ai";
 import { browserModels, defaultBrowserModel } from "./browser-models";
 
@@ -35,7 +35,8 @@ async function selectDevice(preferGpu: boolean): Promise<BrowserDevice> {
   return "wasm";
 }
 
-let generator: TextGenerationPipeline | undefined;
+type GenerateRequest = Extract<ModelRequest, { type: "generate" }>;
+let generate: ((request: GenerateRequest) => Promise<void>) | undefined;
 let modelId = defaultBrowserModel;
 function send(event: ModelEvent) {
   worker.postMessage(event);
@@ -47,36 +48,69 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
       modelId = data.model;
       const model = browserModels[modelId];
       const device = await selectDevice(data.preferGpu);
+      if (device === "wasm" && model.gpuOnly) {
+        send({ type: "error", message: `${model.name} needs WebGPU. Choose Gemma or Qwen3 to run on the CPU.` });
+        return;
+      }
       send({ type: "device", device });
+      if ("webLlmModel" in model) {
+        const { CreateMLCEngine, prebuiltAppConfig } = await import("@mlc-ai/web-llm");
+        const compiled = prebuiltAppConfig.model_list.find(({ model_id }) => model_id === model.webLlmModel);
+        if (!compiled) throw new Error("The browser runtime is missing this model.");
+        const engine = await CreateMLCEngine(model.webLlmModel, {
+          appConfig: { model_list: [{
+            ...compiled,
+            model: `https://huggingface.co/${model.repository}/resolve/${model.revision}/`,
+          }] },
+          initProgressCallback: ({ progress }) => {
+            send({ type: "progress", percent: Math.max(0, Math.min(100, Math.round(progress * 100))) });
+          },
+        });
+        generate = async ({ prompts, maxOutputTokens }) => {
+          const stream = await engine.chat.completions.create({
+            model: model.webLlmModel, messages: prompts, max_tokens: maxOutputTokens, temperature: 0, stream: true,
+          });
+          for await (const chunk of stream) {
+            const text = chunk.choices[0]?.delta.content;
+            if (text) send({ type: "delta", text });
+          }
+        };
+        send({ type: "ready" });
+        return;
+      }
       if (device === "wasm") configureCpu();
+      const dtype = device === "webgpu" ? model.gpuDtype : "q4";
+      const weights = model.gpuOnly ? `model_${dtype}.onnx` : `model_${dtype}.onnx_data`;
       const loaded = await pipeline("text-generation", model.repository, {
         device,
-        dtype: modelId === "qwen3-0.6b" && device === "webgpu" ? "q4f16" : "q4",
+        dtype,
         revision: model.revision,
         progress_callback: (progress) => {
-          if (progress.status === "progress" && progress.file.endsWith(".onnx_data")) {
+          if (progress.status === "progress" && progress.file.endsWith(weights)) {
             send({ type: "progress", percent: Math.max(0, Math.min(100, Math.round(progress.progress))) });
           }
         },
       });
       // Compile the GPU kernels before accepting a chat so initialization failures can fall back to the CPU.
       if (device === "webgpu") await loaded("Hello", { max_new_tokens: 1, do_sample: false });
-      generator = loaded;
+      generate = async ({ prompts, maxOutputTokens }) => {
+        await loaded(prompts, {
+          max_new_tokens: maxOutputTokens,
+          do_sample: false,
+          ...(modelId === "qwen3-0.6b" && { tokenizer_encode_kwargs: { enable_thinking: false } }),
+          streamer: new TextStreamer(loaded.tokenizer, {
+            skip_prompt: true,
+            skip_special_tokens: true,
+            callback_function: (text) => send({ type: "delta", text }),
+          }),
+        });
+      };
       send({ type: "ready" });
       return;
     }
 
-    if (!generator) throw new Error("The model is not loaded.");
-    await generator(data.prompts, {
-      max_new_tokens: data.maxOutputTokens,
-      do_sample: false,
-      ...(modelId === "qwen3-0.6b" && { tokenizer_encode_kwargs: { enable_thinking: false } }),
-      streamer: new TextStreamer(generator.tokenizer, {
-        skip_prompt: true,
-        skip_special_tokens: true,
-        callback_function: (text) => send({ type: "delta", text }),
-      }),
-    });
+    if (!generate) throw new Error("The model is not loaded.");
+    await generate(data);
     send({ type: "done" });
   } catch (error) {
     console.error("Browser AI", error);
