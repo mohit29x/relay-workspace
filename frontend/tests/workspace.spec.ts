@@ -76,15 +76,18 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
         window.addEventListener("relay-test-model-ready", this.ready);
       }
       private emit(data: unknown) { this.dispatchEvent(new MessageEvent("message", { data })); }
-      postMessage(message: { type: string; model: string }) {
+      postMessage(message: { type: "load"; model: string } |
+        { type: "generate"; maxOutputTokens: number; prompts: { role: string; content: string }[] }) {
         if (message.type === "load") {
           document.documentElement.dataset.modelLoads = String(Number(document.documentElement.dataset.modelLoads || 0) + 1);
           document.documentElement.dataset.loadedModel = message.model;
           this.emit({ type: "device", device: message.model.startsWith("qwen2.5") ? "webgpu" : "wasm" });
           this.emit({ type: "progress", percent: 25 });
         } else {
+          document.documentElement.dataset.limit = String(message.maxOutputTokens);
+          document.documentElement.dataset.previousReply = message.prompts.at(-2)?.content;
           this.emit({ type: "delta", text: "Preloaded reply." });
-          this.emit({ type: "done" });
+          this.emit({ type: "done", reachedLimit: message.maxOutputTokens === 128 });
         }
       }
       terminate() { window.removeEventListener("relay-test-model-ready", this.ready); }
@@ -110,7 +113,19 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   expect(starts).toEqual(["/api/conversations/browser"]);
   await expect(page).toHaveURL(/\?chat=/);
   await expect(page.locator("html")).toHaveAttribute("data-model-loads", "1");
+  await expect(page.locator("html")).toHaveAttribute("data-limit", "128");
+  await expect(page.getByText(/Reply limit reached/)).toBeVisible();
+  const continueReply = page.getByRole("button", { name: "Continue", exact: true });
+  await expect(continueReply).toBeEnabled();
+  await continueReply.click();
+  await expect(page.getByRole("article", { name: "Assistant response" })).toHaveCount(2);
+  await expect(page.locator("html")).toHaveAttribute("data-previous-reply", "Preloaded reply.");
+  await expect(page.getByRole("article", { name: "Your message" }).last()).toContainText("Continue from where");
+  await expect(continueReply).toBeEnabled();
   await picker.click();
+  const quick = page.getByRole("checkbox", { name: "Quick reply" });
+  await expect(quick).toBeChecked();
+  await quick.uncheck();
   const source = page.getByRole("combobox", { name: "Model source" });
   await source.selectOption("qwen3-0.6b");
   await expect(picker).toContainText("Qwen3 0.6B · Loading");
@@ -120,6 +135,8 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await page.evaluate(() => window.dispatchEvent(new Event("relay-test-model-ready")));
   const response = page.getByRole("article", { name: "Assistant response" }).last();
   await expect(response).toContainText("Qwen3 0.6B");
+  await expect(page.locator("html")).toHaveAttribute("data-limit", "512");
+  await expect(page.getByText(/Reply limit reached/)).toHaveCount(0);
   await expect(response).toContainText("Preloaded reply.");
   await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
   for (const [id, label] of [["qwen2.5-1.5b", "Qwen2.5 1.5B"], ["qwen2.5-coder-1.5b", "Qwen2.5 Coder 1.5B"]]) {
@@ -131,12 +148,15 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
     await page.getByRole("button", { name: "Send message" }).click();
     await page.evaluate(() => window.dispatchEvent(new Event("relay-test-model-ready")));
     await expect(response).toContainText(label);
+    await expect(page.locator("html")).toHaveAttribute("data-limit", "1024");
     await expect(response).toContainText("Preloaded reply.");
     await expect(page.getByRole("button", { name: "Stop generation" })).toHaveCount(0);
   }
   await page.reload();
   await expect(response).toContainText("Qwen2.5 Coder 1.5B");
   await expect(picker).toContainText("Qwen2.5 Coder 1.5B");
+  await picker.click();
+  await expect(quick).not.toBeChecked();
 });
 
 test("hands off to a saved website and imports into the originating chat", async ({ page, context }) => {

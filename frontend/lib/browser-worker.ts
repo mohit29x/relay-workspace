@@ -36,7 +36,7 @@ async function selectDevice(preferGpu: boolean): Promise<BrowserDevice> {
 }
 
 type GenerateRequest = Extract<ModelRequest, { type: "generate" }>;
-let generate: ((request: GenerateRequest) => Promise<void>) | undefined;
+let generate: ((request: GenerateRequest) => Promise<boolean>) | undefined;
 let modelId = defaultBrowserModel;
 function send(event: ModelEvent) {
   worker.postMessage(event);
@@ -71,10 +71,13 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
           const stream = await engine.chat.completions.create({
             model: model.webLlmModel, messages: prompts, max_tokens: maxOutputTokens, temperature: 0, stream: true,
           });
+          let reachedLimit = false;
           for await (const chunk of stream) {
+            if (chunk.choices[0]?.finish_reason === "length") reachedLimit = true;
             const text = chunk.choices[0]?.delta.content;
             if (text) send({ type: "delta", text });
           }
+          return reachedLimit;
         };
         send({ type: "ready" });
         return;
@@ -95,6 +98,7 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
       // Compile the GPU kernels before accepting a chat so initialization failures can fall back to the CPU.
       if (device === "webgpu") await loaded("Hello", { max_new_tokens: 1, do_sample: false });
       generate = async ({ prompts, maxOutputTokens }) => {
+        let generated = 0;
         await loaded(prompts, {
           max_new_tokens: maxOutputTokens,
           do_sample: false,
@@ -102,17 +106,19 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
           streamer: new TextStreamer(loaded.tokenizer, {
             skip_prompt: true,
             skip_special_tokens: true,
+            token_callback_function: (tokens) => { generated += tokens.length; },
             callback_function: (text) => send({ type: "delta", text }),
           }),
         });
+        return generated >= maxOutputTokens;
       };
       send({ type: "ready" });
       return;
     }
 
     if (!generate) throw new Error("The model is not loaded.");
-    await generate(data);
-    send({ type: "done" });
+    const reachedLimit = await generate(data);
+    send({ type: "done", reachedLimit });
   } catch (error) {
     console.error("Browser AI", error);
     const { name } = browserModels[modelId];

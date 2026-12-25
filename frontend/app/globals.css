@@ -187,7 +187,7 @@ kbd { font: 11px/1 var(--font-body); padding: 4px 5px; border: 1px solid var(--l
 .message-user { justify-self: end; width: fit-content; max-width: min(85%, 670px); display: flex; flex-direction: column; align-items: flex-end; }
 .user-content { background: var(--raised); border: 1px solid var(--line); padding: 11px 15px; border-radius: 15px 15px 4px 15px; white-space: pre-wrap; word-break: break-word; }
 .message-tools { display: flex; align-items: center; gap: 3px; color: var(--subtle); margin-top: 4px; }
-.message-tools .button { width: 29px; height: 29px; }
+.message-tools .button-icon { width: 29px; height: 29px; }
 .message-status { display: inline-block; color: var(--warning); font-size: 12px; margin-top: 8px; }
 .markdown-content { color: var(--text); font-size: 15px; line-height: 1.72; overflow-wrap: anywhere; }
 .markdown-content > * + * { margin-top: 12px; }
@@ -380,6 +380,8 @@ button.row-link:hover strong { color: var(--accent); }
   .chat-welcome { width: calc(100% - 28px); }
   .message-list { width: calc(100% - 28px); }
   .composer-dock { padding: 8px 10px 12px; }
+  .model-menu { width: min(282px, calc(100vw - 128px)); max-height: 60dvh; overflow-y: auto; }
+  .model-menu select, .model-popover, .model-popover summary span { min-width: 0; }
   .auth-shell { grid-template-columns: 1fr; }
   .auth-story { border-right: none; border-bottom: 1px solid var(--line); min-height: 0; padding: 22px; }
   .auth-intro { padding: 24px 0 6px; }

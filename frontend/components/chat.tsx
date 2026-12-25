@@ -12,7 +12,7 @@ import {
   api, errorText, generate, upload, type Attachment, type Message, type Project, type Provider,
   type Route, type StreamEvent, type Thread, type ThreadDetail, type Turn, type User,
 } from "@/lib/api";
-import { BrowserModel, generateInBrowser, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
+import { BrowserModel, generateInBrowser, quickReplyTokens, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
 import { browserModels, defaultBrowserModel, isBrowserModelId, type BrowserModelId } from "@/lib/browser-models";
 import type { TransferKind } from "@/lib/external";
 import { Button } from "./ui/button";
@@ -38,9 +38,9 @@ const prompts = [
   { icon: <Brain size={17} />, title: "Save a preference", text: "Remember that I prefer ", focusEnd: true },
 ];
 
-function MessageBody({ message, live, onCopy, onEdit, onRegenerate, onBranch, showDocument, busy, last }: {
+function MessageBody({ message, live, onCopy, onEdit, onRegenerate, onBranch, onContinue, showDocument, busy, last }: {
   message: Message; live?: boolean; onCopy: (value: string) => Promise<boolean>; onEdit?: () => void;
-  onRegenerate?: () => void; onBranch?: () => void;
+  onRegenerate?: () => void; onBranch?: () => void; onContinue?: () => void;
   showDocument: (document: Attachment) => void; busy: boolean; last: boolean;
 }) {
   const [copied, setCopied] = useState(false);
@@ -63,6 +63,7 @@ function MessageBody({ message, live, onCopy, onEdit, onRegenerate, onBranch, sh
       </button>)}</div>}
     {message.status !== "complete" && <span className="message-status">{message.status === "stopped" ? "Generation stopped" : "Response interrupted"}</span>}
     {!live && <div className="message-tools">
+      {onContinue && <Button variant="ghost" size="sm" onClick={onContinue} disabled={busy}>Continue <ArrowRight size={14} /></Button>}
       <Button size="icon" variant="ghost" title="Copy message" aria-label="Copy message" onClick={async () => {
         if (await onCopy(message.content)) { setCopied(true); window.setTimeout(() => setCopied(false), 1200); }
       }}><Copy size={15} /></Button>{copied && <small role="status">Copied</small>}
@@ -90,6 +91,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [route, setRoute] = useState<Route | null>(null);
   const [automatic, setAutomatic] = useState(user.auto_route);
   const browserPreference = `relay-browser-ai-${user.id}`;
+  const quickPreference = `relay-quick-reply-${user.id}`;
+  const [quickReply, setQuickReply] = useState(() =>
+    typeof window === "undefined" || window.localStorage.getItem(quickPreference) !== "false");
   const [browserSelection, setBrowserSelection] = useState<BrowserModelId | null>(() => {
     const stored = typeof window !== "undefined" ? window.localStorage.getItem(browserPreference) : null;
     if (stored === "true") return defaultBrowserModel;
@@ -328,7 +332,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       };
       requestOpened = true;
       if (local && controller && device) {
-        await generateInBrowser(local, device, targetId, project?.id || null, payload, controller.signal, onEvent);
+        await generateInBrowser(local, device, targetId, project?.id || null, payload, quickReply, controller.signal, onEvent);
       } else if (targetId) {
         await generate(targetId, { ...payload, automatic,
           ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
@@ -434,6 +438,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           {messages.map((message, index) => <MessageBody key={message.id} message={message} busy={locked || branching} last={index === messages.length - 1}
             onCopy={copy} showDocument={setPreview} onEdit={message.role === "user" ? () => setEditing(message) : undefined}
             onBranch={threadId && message.id !== "pending-user" ? () => void branch(message.id) : undefined}
+            onContinue={index === messages.length - 1 && message.role === "assistant" && browserSelected &&
+              message.provider === "Browser AI" && message.model === browserInfo.name && !draft && !pending.length
+              ? () => void run("send", "Continue from where you left off. Add only new information.") : undefined}
             onRegenerate={message.role === "user" || messages[index - 1]?.role === "user"
               ? () => void run("regenerate", undefined, message.id) : undefined} />)}
           {live && <MessageBody message={{ id: "live", role: "assistant", content: live, status: "complete",
@@ -496,9 +503,18 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
                     </option>)}
                   </optgroup>
                 </select></label>
-                {browserSelected ? <small className="browser-model-hint">{canSend
-                  ? `Runs on this device without an API key. First use downloads ${browserInfo.download}.`
-                  : "Update your browser to use Browser AI."}</small> : <>
+                {browserSelected ? <>
+                  <small className="browser-model-hint">{canSend
+                    ? `Runs on this device without an API key. First use downloads ${browserInfo.download}.`
+                    : "Update your browser to use Browser AI."}</small>
+                  <label className="settings-toggle"><span><strong>Quick reply</strong>
+                    <small>Up to {quickReplyTokens} tokens. Use Continue for more.</small></span>
+                    <input type="checkbox" aria-label="Quick reply" className="switch" checked={quickReply} disabled={locked}
+                      onChange={(event) => {
+                        setQuickReply(event.target.checked);
+                        window.localStorage.setItem(quickPreference, String(event.target.checked));
+                      }} /></label>
+                </> : <>
                   <label className="settings-toggle"><span><strong>Automatic routing</strong><small>Use provider priority and availability</small></span>
                     <input type="checkbox" aria-label="Automatic routing" className="switch" checked={automatic} disabled={locked}
                       onChange={(event) => setAutomatic(event.target.checked)} /></label>

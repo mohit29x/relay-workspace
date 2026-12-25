@@ -10,7 +10,8 @@ export type ModelEvent =
   | { type: "device"; device: BrowserDevice }
   | { type: "progress"; percent: number }
   | { type: "delta"; text: string }
-  | { type: "ready" | "done" }
+  | { type: "ready" }
+  | { type: "done"; reachedLimit: boolean }
   | { type: "error"; message: string };
 
 type BrowserTurn = {
@@ -25,6 +26,7 @@ type BrowserTurn = {
 };
 type BrowserStatus = "complete" | "stopped" | "interrupted";
 type BrowserReply = { status: BrowserStatus; message: Message | null; notice?: string };
+export const quickReplyTokens = 128;
 
 export function supportsBrowserAI() {
   return typeof Worker !== "undefined" && typeof WebAssembly !== "undefined"
@@ -42,7 +44,7 @@ export class BrowserModel {
 
   private request(
     data: ModelRequest, signal: AbortSignal, receive: (event: ModelEvent) => void,
-  ): Promise<void> {
+  ): Promise<boolean> {
     signal.throwIfAborted();
     const worker = this.worker ??= new Worker(new URL("./browser-worker.ts", import.meta.url), { type: "module" });
     const success = data.type === "load" ? "ready" : "done";
@@ -62,7 +64,7 @@ export class BrowserModel {
       const onMessage = ({ data: event }: MessageEvent<ModelEvent>) => {
         if (event.type === success) {
           clean();
-          resolve();
+          resolve(event.type === "done" && event.reachedLimit);
         } else if (event.type === "error") {
           fail(new Error(event.message));
         } else {
@@ -99,7 +101,7 @@ export class BrowserModel {
   async generate(prompts: BrowserPrompt[], maxOutputTokens: number, signal: AbortSignal, delta: (text: string) => void) {
     const device = this.device;
     try {
-      await this.request({ type: "generate", prompts, maxOutputTokens }, signal, (event) => {
+      return await this.request({ type: "generate", prompts, maxOutputTokens }, signal, (event) => {
         if (event.type === "delta") delta(event.text);
       });
     } catch (cause) {
@@ -116,8 +118,8 @@ export class BrowserModel {
 }
 
 export async function generateInBrowser(
-  model: BrowserModel, device: BrowserDevice, threadId: string | null, projectId: string | null, payload: Turn, signal: AbortSignal,
-  emit: (event: StreamEvent) => void,
+  model: BrowserModel, device: BrowserDevice, threadId: string | null, projectId: string | null, payload: Turn,
+  quickReply: boolean, signal: AbortSignal, emit: (event: StreamEvent) => void,
 ) {
   signal.throwIfAborted();
   const path = threadId ? `/conversations/${threadId}/browser` : "/conversations/browser";
@@ -133,12 +135,19 @@ export async function generateInBrowser(
   let content = "";
   let status: BrowserStatus = "complete";
   let issue: string | undefined;
+  let reachedLimit = false;
   try {
     const timed = AbortSignal.any([signal, AbortSignal.timeout(device === "wasm" ? 300_000 : 180_000)]);
     const prompts: BrowserPrompt[] = turn.system
       ? [{ role: "system", content: turn.system }, ...turn.messages]
       : turn.messages;
-    await model.generate(prompts, turn.max_output_tokens, timed, (chunk) => {
+    // The server reserves the full context budget. Only the local generation length changes.
+    const limit = quickReply ? Math.min(quickReplyTokens, turn.max_output_tokens) : turn.max_output_tokens;
+    const latest = prompts.at(-1);
+    if (quickReply && latest?.role === "user") {
+      latest.content += "\n\nAnswer in one or two short sentences. Skip the introduction.";
+    }
+    reachedLimit = await model.generate(prompts, limit, timed, (chunk) => {
       const text = chunk.replaceAll("\0", "");
       content += text;
       if (text) emit({ type: "delta", text });
@@ -162,7 +171,10 @@ export async function generateInBrowser(
     if (cause instanceof ApiError && cause.status < 500) throw cause;
     finished = await api<BrowserReply>(replyPath, "PUT", reply);
   }
-  if (finished.notice) emit({ type: "notice", message: finished.notice });
+  const limitNotice = reachedLimit && finished.status === "complete" && finished.message
+    ? "Reply limit reached. Select Continue for the next part." : "";
+  const notice = [finished.notice, limitNotice].filter(Boolean).join(" ");
+  if (notice) emit({ type: "notice", message: notice });
   if (issue) emit({ type: "error", message: issue });
   if (finished.status === "stopped" && !finished.message) emit({ type: "notice", message: "Generation stopped." });
   emit({ type: "done", message: finished.message, status: finished.status });
