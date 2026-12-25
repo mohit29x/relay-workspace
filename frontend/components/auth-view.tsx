@@ -14,6 +14,7 @@ export function AuthView({ allowRegistration, onLogin }: { allowRegistration: bo
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     const fields = new FormData(event.currentTarget);
     setBusy(true);
     setError("");
@@ -49,7 +50,7 @@ export function AuthView({ allowRegistration, onLogin }: { allowRegistration: bo
         <FormError value={error} />
         <Button disabled={busy} type="submit">{busy ? "Please wait…" : register ? "Create account" : "Sign in"}<ArrowRight size={17} /></Button>
         {allowRegistration && <div className="auth-switch">{register ? "Already have an account?" : "New to Relay?"}{" "}
-          <button type="button" onClick={() => { setRegister(!register); setError(""); }}>
+          <button type="button" disabled={busy} onClick={() => { setRegister(!register); setError(""); }}>
             {register ? "Sign in" : "Create an account"}
           </button>
         </div>}

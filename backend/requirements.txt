@@ -6,6 +6,6 @@ httpx==0.28.1
 cryptography==50.0.0
 argon2-cffi==25.1.0
 python-multipart==0.0.31
-pypdf==6.21.4
+pypdf==7.4.2
 python-docx==1.2.0
 fastembed==0.9.1

@@ -24,6 +24,31 @@ async function seedThread(page: Page, title: string, messages: { role: string; c
   return id as string;
 }
 
+test("keeps a pending sign-in error on the sign-in form", async ({ page }) => {
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/auth/login", async (route) => {
+    await pending;
+    await route.fulfill({ status: 401, json: { detail: "Email or password is incorrect." } });
+  });
+  await page.goto("/");
+  await page.getByLabel("Email", { exact: true }).fill("login@example.test");
+  await page.getByLabel("Password", { exact: true }).fill("example-password");
+  const switchForm = page.getByRole("button", { name: "Create an account" });
+  try {
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(switchForm).toBeDisabled();
+  } finally {
+    release();
+  }
+  const error = page.getByText("Email or password is incorrect.");
+  await expect(error).toBeVisible();
+  await expect(switchForm).toBeEnabled();
+  await switchForm.click();
+  await expect(page.getByRole("heading", { name: "Create your account" })).toBeVisible();
+  await expect(error).toHaveCount(0);
+});
+
 test("branches from a message and opens the intact original", async ({ page }) => {
   await register(page, "Branch");
   const parent = await seedThread(page, "Planning", [

@@ -21,6 +21,11 @@ export const browserModels = {
     revision: "9bd564b064631febf14deadcac492efb761d60c3",
     download: "about 880 MB",
     webLlmModel: "Qwen2.5-1.5B-Instruct-q4f16_1-MLC",
+    integrity: {
+      model_lib: "sha256-FV73NZyFn31kb0xa3FSNd5R12j4xlnAcep1LgoJ1Wag=",
+      config: "sha256-faSVQhLT8hqRzD5pPRefYyE/1XNWeWhH9l1/lUeKH54=",
+      tokenizer: { "tokenizer.json": "sha256-wDghF+oynN8JcEETL21zWSS2l5JNb2/DlFcT6WzodTk=" },
+    },
     gpuOnly: true,
   },
   "qwen2.5-coder-1.5b": {

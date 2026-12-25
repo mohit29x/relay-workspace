@@ -61,6 +61,7 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
           appConfig: { model_list: [{
             ...compiled,
             model: `https://huggingface.co/${model.repository}/resolve/${model.revision}/`,
+            integrity: model.integrity,
           }] },
           initProgressCallback: ({ progress }) => {
             send({ type: "progress", percent: Math.max(0, Math.min(100, Math.round(progress * 100))) });
