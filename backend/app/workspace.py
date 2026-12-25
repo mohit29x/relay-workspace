@@ -165,7 +165,7 @@ async def conversation(thread_id: UUID, request: Request, user=Depends(current_u
     async with request.app.state.db.connection() as conn:
         thread = await require_thread(conn, user["id"], thread_id)
         messages = await many(conn, """
-            SELECT m.id, m.role, m.content, m.provider, m.model, m.status, m.created_at, m.sources,
+            SELECT m.id, m.role, m.content, m.provider, m.model, m.status, m.created_at, m.sources, m.timing,
                 coalesce((
                     SELECT jsonb_agg(jsonb_build_object('id', d.id, 'filename', d.filename) ORDER BY d.created_at)
                     FROM message_documents md JOIN documents d ON md.document_id = d.id WHERE md.message_id = m.id
@@ -246,11 +246,12 @@ async def branch_conversation(thread_id: UUID, data: BranchInput, request: Reque
                 sources = [{**item, "document_id": str(document_map[UUID(item["document_id"])])}
                            for item in message["sources"] if UUID(item["document_id"]) in document_map]
                 copies.append((message_id, branch["id"], message["role"], message["content"], message["provider"],
-                               message["model"], Jsonb(sources), message["status"], message["created_at"]))
+                               message["model"], Jsonb(sources), message["status"], message["created_at"],
+                               Jsonb(message["timing"]) if message["timing"] else None))
                 attachments.extend((message_id, document_map[item]) for item in message["documents"] if item in document_map)
             await cursor.executemany("""
-                INSERT INTO messages (id, conversation_id, role, content, provider, model, sources, status, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO messages (id, conversation_id, role, content, provider, model, sources, status, created_at, timing)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """, copies)
             if attachments:
                 await cursor.executemany("INSERT INTO message_documents VALUES (%s, %s)", attachments)

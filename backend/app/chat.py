@@ -16,20 +16,15 @@ from .adapters import ProviderError, make_adapter
 from .auth import current_user
 from .db import many, one
 from .memory import RECENT_TURNS, build_transfer, latest_capacity, learn, summarize, tokens
-from .models import BrowserReplyInput, BrowserTurnInput, ConversationInput, GenerateInput, NewBrowserTurnInput
+from .models import (BROWSER_MODELS, REPLY_LIMITS, BrowserReplyInput, BrowserTurnInput, ConversationInput,
+                     GenerateInput, NewBrowserTurnInput)
 from .providers import adapter_error, cloud_models_paused, record_failure, record_success
 from .workspace import THREAD_PUBLIC, insert_conversation, require_thread
 
 router = APIRouter(prefix="/api/conversations")
 logger = logging.getLogger(__name__)
 BROWSER_PROVIDER = "Browser AI"
-BROWSER_MODELS = {
-    "gemma-3-270m": "Gemma 3 270M",
-    "qwen3-0.6b": "Qwen3 0.6B",
-    "qwen2.5-1.5b": "Qwen2.5 1.5B",
-    "qwen2.5-coder-1.5b": "Qwen2.5 Coder 1.5B",
-}
-REPLY_COLUMNS = "id, role, content, provider, model, status, sources, created_at"
+REPLY_COLUMNS = "id, role, content, provider, model, status, sources, created_at, timing"
 
 
 def options(providers, data, preferred, content, attachments):
@@ -129,14 +124,14 @@ async def release_generation(conn, thread_id):
     """, (thread_id,))
 
 
-async def save_reply(conn, thread_id, reply_id, content, provider, model, status, sources):
+async def save_reply(conn, thread_id, reply_id, content, provider, model, status, sources, timing=None):
     message = None
     if content:
         message = await one(conn, f"""
-            INSERT INTO messages (id, conversation_id, role, content, provider, model, status, sources)
-            VALUES (%s, %s, 'assistant', %s, %s, %s, %s, %s)
+            INSERT INTO messages (id, conversation_id, role, content, provider, model, status, sources, timing)
+            VALUES (%s, %s, 'assistant', %s, %s, %s, %s, %s, %s)
             RETURNING {REPLY_COLUMNS}
-        """, (reply_id, thread_id, content, provider, model, status, Jsonb(sources)))
+        """, (reply_id, thread_id, content, provider, model, status, Jsonb(sources), Jsonb(timing) if timing else None))
         message["attachments"] = []
     await summarize(conn, thread_id)
     await release_generation(conn, thread_id)
@@ -170,6 +165,8 @@ class Generation:
         self.model = None
         self.context = None
         self.attempt = None
+        self.timing = None
+        self.started = time.monotonic()
 
     def emit(self, event, **data):
         self.events.put_nowait((event, data))
@@ -255,6 +252,14 @@ class Generation:
                                 self.emit("delta", text=chunk.text)
                             if chunk.done:
                                 done = True
+                                elapsed = round((time.monotonic() - self.attempt[0]) * 1000)
+                                load = min(elapsed, max(0, chunk.load_ms))
+                                self.timing = {
+                                    "prepare_ms": round((self.attempt[0] - self.started) * 1000),
+                                    "load_ms": load, "generate_ms": elapsed - load,
+                                    "limited": chunk.limited or (provider["kind"] == "ollama"
+                                                                 and self.attempt[3] == model["max_output"]),
+                                }
                                 break
                     if not done:
                         raise ProviderError("The provider stream closed unexpectedly.", retryable=True)
@@ -287,7 +292,7 @@ class Generation:
             return await save_reply(
                 conn, self.thread["id"], uuid4(), "".join(self.output),
                 self.provider["name"] if self.provider else None, self.model["id"] if self.model else None,
-                "interrupted" if status == "error" else status, self.context.sources if self.context else [],
+                "interrupted" if status == "error" else status, self.context.sources if self.context else [], self.timing,
             )
 
     async def run(self):
@@ -364,6 +369,14 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
         project = await one(conn, "SELECT preferred_model FROM projects WHERE id = %s", (thread["project_id"],))
         candidates = options(providers, data, project["preferred_model"] if project else "",
                              message["content"], doc_ids)
+        if data.reply_length:
+            limit = REPLY_LIMITS[data.reply_length]
+            # Ollama's saved length is a default. Cloud providers retain their configured ceiling.
+            candidates = [
+                (provider, {**model, "max_output": limit if provider["kind"] == "ollama"
+                            else min(limit, model["max_output"])})
+                for provider, model in candidates
+            ]
     generation = Generation(state, user, thread, message, recent, doc_ids, candidates,
                             data.automatic and user["allow_fallback"])
     job = asyncio.create_task(generation.run())
@@ -384,7 +397,9 @@ async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Reques
 
 
 async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=None):
-    model = BROWSER_MODELS[data.model]
+    on_device = data.device == "ollama"
+    provider = "Ollama on this device" if on_device else BROWSER_PROVIDER
+    model = data.model if on_device else BROWSER_MODELS[data.model]
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
     async with state.db.connection() as conn:
@@ -395,9 +410,9 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
         thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data, new_thread=new_thread)
         generation_id = thread["generation_id"]
         await conn.execute("""
-            INSERT INTO browser_generations (id, conversation_id, user_message_id, model)
-            VALUES (%s, %s, %s, %s)
-        """, (generation_id, thread_id, message["id"], model))
+            INSERT INTO browser_generations (id, conversation_id, user_message_id, model, provider)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (generation_id, thread_id, message["id"], model, provider))
     try:
         transfer = await build_transfer(state, user, thread, recent, doc_ids)
         instruction = ""
@@ -407,6 +422,10 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
         if data.device == "webgpu":
             context_window = 4096 if data.requires_webgpu else 8192
             max_output = 1024
+        if on_device:
+            max_output = 1024
+        if data.reply_length:
+            max_output = min(max_output, REPLY_LIMITS[data.reply_length])
         context = transfer.package({"context_window": context_window, "max_output": max_output},
                                    system_context=instruction)
         async with state.db.connection() as conn:
@@ -434,7 +453,7 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
     if context.shortened:
         detail = "The latest message was shortened to fit the browser model’s context window."
         notice = f"{notice} {detail}" if notice else detail
-    result = {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": model,
+    result = {"generation_id": generation_id, "provider": provider, "model": model,
               "system": context.system.strip(), "messages": context.messages, "notice": notice,
               "max_output_tokens": max_output}
     if new_thread:
@@ -442,18 +461,18 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
     return result
 
 
-async def save_browser_reply(conn, thread, run, status, content):
+async def save_browser_reply(conn, thread, run, status, content, timing=None):
     latency = max(0, round((datetime.now(timezone.utc) - thread["generation_started"]).total_seconds() * 1000))
     await conn.execute("""
         INSERT INTO usage_events (id, user_id, conversation_id, provider, model, status,
             latency_ms, input_tokens, output_tokens, tokens_estimated, estimated_cost, fallback)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, true, 0, false)
-    """, (uuid4(), thread["user_id"], thread["id"], BROWSER_PROVIDER, run["model"],
+    """, (uuid4(), thread["user_id"], thread["id"], run["provider"], run["model"],
           status, latency, run["input_tokens"] or 0, tokens(content)))
     await conn.execute("UPDATE browser_generations SET status = %s, sources = '[]'::jsonb WHERE id = %s",
                        (status, run["id"]))
-    return await save_reply(conn, thread["id"], run["id"], content, BROWSER_PROVIDER, run["model"],
-                            status, run["sources"])
+    return await save_reply(conn, thread["id"], run["id"], content, run["provider"], run["model"],
+                            status, run["sources"], timing)
 
 
 @router.put("/{thread_id}/browser/{generation_id}")
@@ -476,7 +495,8 @@ async def finish_browser(thread_id: UUID, generation_id: UUID, data: BrowserRepl
             raise HTTPException(409, "The browser response is no longer active.")
         if run["input_tokens"] is None:
             raise HTTPException(409, "The browser context is still being prepared.")
-        saved = await save_browser_reply(conn, thread, run, data.status, data.content)
+        saved = await save_browser_reply(conn, thread, run, data.status, data.content,
+                                         data.timing.model_dump() if data.timing else None)
         user_message = await one(conn, "SELECT id, content FROM messages WHERE id = %s", (run["user_message_id"],))
     warning = await learn_turn(state, user, thread, user_message) if data.status == "complete" else None
     return {"status": data.status, "message": saved, "notice": warning}

@@ -459,7 +459,7 @@ def test_context_transfer_isolation_and_usage():
         if host == "api.openai.com":
             token = {"choices": [{"delta": {"content": "OpenAI reply"}}]}
             return sse(token, {"choices": [], "usage": {"prompt_tokens": 42, "completion_tokens": 5}}, "[DONE]")
-        return httpx.Response(200, json={"message": {"content": "Ollama reply"}, "done": True,
+        return httpx.Response(200, json={"message": {"content": "Ollama reply"}, "done": True, "done_reason": "length",
                                          "prompt_eval_count": 34, "eval_count": 5})
 
     async def exercise():
@@ -547,9 +547,11 @@ def test_context_transfer_isolation_and_usage():
                 last = chat["messages"][-1]
                 regenerated = await owner.post(f"{thread_path}/generate", json={
                     "action": "regenerate", "message_id": last["id"], "automatic": False,
-                    "provider_id": ollama["id"], "model": "test-ollama",
+                    "provider_id": ollama["id"], "model": "test-ollama", "reply_length": "standard",
                 })
                 assert "Ollama reply" in regenerated.text
+                assert calls[-1][1]["options"]["num_predict"] == 512
+                assert response_json(await owner.get(thread_path))["messages"][-1]["timing"]["limited"]
                 edited = await owner.post(f"{thread_path}/generate", json={
                     "action": "edit", "message_id": chat["messages"][0]["id"], "content": "Read the Cedar release attachment.",
                     "automatic": False, "provider_id": gemini["id"], "model": "test-gemini",
@@ -610,6 +612,20 @@ def test_first_browser_turn_creates_one_owned_conversation():
                 assert not saved["generation_active"]
                 assert [item["content"] for item in saved["messages"]] == [payload["content"], reply["content"]]
                 assert len(response_json(await owner.get("/api/conversations"))) == 1
+                local = {"device": "ollama", "model": "qwen2.5:1.5b", "content": "What comes next?"}
+                for invalid in ({"model": "https://localhost"}, {"model": "qwen:cloud"}, {"reply_length": "unlimited"}):
+                    assert (await owner.post(f"{path}/browser", json={**local, **invalid})).status_code == 422
+                for length, cap in (("quick", 128), ("standard", 512), ("detailed", 1024)):
+                    turn = response_json(await owner.post(f"{path}/browser", json={**local, "reply_length": length}), 201)
+                    assert turn["max_output_tokens"] == cap
+                    assert turn["provider"] == "Ollama on this device"
+                    finish = f"{path}/browser/{turn['generation_id']}"
+                    timing = {"load_ms": 4, "prepare_ms": 10, "generate_ms": 28, "limited": True}
+                    assert (await owner.put(finish, json={**reply, "timing": {**timing, "load_ms": -1}})).status_code == 422
+                    saved = response_json(await owner.put(finish, json={**reply, "timing": timing}))
+                    assert saved["message"]["provider"] == turn["provider"]
+                    assert saved["message"]["model"] == local["model"]
+                    assert saved["message"]["timing"] == timing
 
     run(exercise())
 

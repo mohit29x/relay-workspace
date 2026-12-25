@@ -11,8 +11,11 @@ export type Thread = {
 export type SearchResult = Thread & { snippet?: string | null };
 export type Source = { label: string; filename: string; position: number; document_id: string };
 export type Attachment = { id: string; filename: string };
+export type ReplyTiming = { load_ms: number; prepare_ms: number; generate_ms: number; limited: boolean };
+export type ReplyLength = "quick" | "standard" | "detailed";
 export type Message = {
   id: string; role: "user" | "assistant"; content: string; provider?: string; model?: string;
+  timing?: ReplyTiming | null;
   status: "complete" | "stopped" | "interrupted"; sources: Source[]; attachments: Attachment[]; created_at?: string;
 };
 export type ThreadDetail = { conversation: Thread; summary: string; generation_active: boolean; messages: Message[] };
@@ -47,6 +50,7 @@ export type Usage = { days: number; totals: Totals; models: (Totals & { provider
 export type Route = { provider: string; model: string; fallback: boolean };
 export type Turn = {
   action: "send" | "edit" | "regenerate"; content?: string; message_id?: string; document_ids?: string[];
+  reply_length?: ReplyLength;
 };
 export type Generate = Turn & {
   automatic: boolean; provider_id?: string; model?: string;

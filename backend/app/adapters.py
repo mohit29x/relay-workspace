@@ -21,6 +21,8 @@ class Chunk:
     input_tokens: int | None = None
     output_tokens: int | None = None
     done: bool = False
+    load_ms: int = 0
+    limited: bool = False
 
 
 def retry_delay(value):
@@ -208,7 +210,9 @@ class Ollama(Adapter):
             if event.get("error"):
                 raise ProviderError("Ollama could not generate with this model.")
             yield Chunk(event.get("message", {}).get("content", ""),
-                        event.get("prompt_eval_count"), event.get("eval_count"), event.get("done", False))
+                        event.get("prompt_eval_count"), event.get("eval_count"), event.get("done", False),
+                        load_ms=round((event.get("load_duration") or 0) / 1_000_000),
+                        limited=event.get("done_reason") == "length")
 
 
 def make_adapter(http, settings, cipher, provider):

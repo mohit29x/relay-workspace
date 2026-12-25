@@ -76,10 +76,10 @@ export function ProvidersPanel({ providers, localOnly, ollamaConfigured, openCha
   return <Panel title="AI providers" description="Manage connections, model availability, and routing priority." action={add}>
     <FormError value={error} />
     {!ollamaConfigured && <div className="callout"><Cable size={17} />
-      To use Ollama on your computer, open Relay locally. On this site, choose Browser AI to chat without an API key.
+      For Ollama on your computer, open the chat model picker and select Connect local Ollama.
     </div>}
-    {providers.length === 0 ? <Empty icon={<Cable />} title={browserOnly ? "Choose a Browser AI model" : "Connect your first provider"}
-      text={browserOnly ? "Open the model picker in chat to choose Gemma or Qwen3."
+    {providers.length === 0 ? <Empty icon={<Cable />} title={browserOnly ? "Choose a local model" : "Connect your first provider"}
+      text={browserOnly ? "Use Browser AI or connect to Ollama on this device."
         : localOnly ? "Connect an Ollama server to run local models." : "Connect a provider to use its models in chat."}
       action={browserOnly ? <Button onClick={openChat}>Open chat</Button> : add} /> :
       <div className="entity-grid">{providers.map((provider) => {

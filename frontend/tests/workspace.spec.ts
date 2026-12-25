@@ -87,6 +87,9 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
           document.documentElement.dataset.limit = String(message.maxOutputTokens);
           document.documentElement.dataset.previousReply = message.prompts.at(-2)?.content;
           this.emit({ type: "delta", text: "Preloaded reply." });
+          if (message.prompts.at(-1)?.content.startsWith("Write the next part")) {
+            this.emit({ type: "delta", text: " A new point." });
+          }
           this.emit({ type: "done", reachedLimit: message.maxOutputTokens === 128 });
         }
       }
@@ -120,12 +123,14 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await continueReply.click();
   await expect(page.getByRole("article", { name: "Assistant response" })).toHaveCount(2);
   await expect(page.locator("html")).toHaveAttribute("data-previous-reply", "Preloaded reply.");
+  await expect(page.locator(".markdown-content").last()).toHaveText("A new point.");
+  await expect(page.getByLabel("Reply timing").last()).toContainText("Limit reached");
   await expect(page.getByRole("article", { name: "Your message" }).last()).toContainText("Continue from where");
   await expect(continueReply).toBeEnabled();
   await picker.click();
-  const quick = page.getByRole("checkbox", { name: "Quick reply" });
-  await expect(quick).toBeChecked();
-  await quick.uncheck();
+  const length = page.getByRole("combobox", { name: "Reply length" });
+  await expect(length).toHaveValue("quick");
+  await length.selectOption("standard");
   const source = page.getByRole("combobox", { name: "Model source" });
   await source.selectOption("qwen3-0.6b");
   await expect(picker).toContainText("Qwen3 0.6B · Loading");
@@ -139,6 +144,7 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await expect(page.getByText(/Reply limit reached/)).toHaveCount(0);
   await expect(response).toContainText("Preloaded reply.");
   await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
+  await length.selectOption("detailed");
   for (const [id, label] of [["qwen2.5-1.5b", "Qwen2.5 1.5B"], ["qwen2.5-coder-1.5b", "Qwen2.5 Coder 1.5B"]]) {
     if (!(await source.isVisible())) await picker.click();
     await expect(source.getByRole("option", { name: `${label} (WebGPU)` })).toHaveAttribute("value", id);
@@ -155,8 +161,7 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await page.reload();
   await expect(response).toContainText("Qwen2.5 Coder 1.5B");
   await expect(picker).toContainText("Qwen2.5 Coder 1.5B");
-  await picker.click();
-  await expect(quick).not.toBeChecked();
+  await expect(page.getByLabel("Reply timing")).toHaveCount(5);
 });
 
 test("hands off to a saved website and imports into the originating chat", async ({ page, context }) => {
@@ -326,14 +331,14 @@ test("creates a project, saves and edits memory, previews knowledge, and switche
   await expect(page.getByRole("textbox", { name: "Message Relay" })).toBeVisible();
 });
 
-test("points users to Browser AI when the Relay server has no Ollama connection", async ({ page }) => {
+test("offers local Ollama when the Relay server has no Ollama connection", async ({ page }) => {
   await page.route("**/api/auth/config", async (route) => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...await response.json(), ollama_configured: false } });
   });
   await register(page, "Hosted");
   await page.getByRole("button", { name: "AI providers", exact: true }).click();
-  await expect(page.getByText("To use Ollama on your computer, open Relay locally.", { exact: false })).toBeVisible();
+  await expect(page.getByText(/select Connect local Ollama/)).toBeVisible();
   await page.getByRole("button", { name: "Connect provider" }).first().click();
   await expect(page.getByRole("combobox", { name: "Provider" }).getByRole("option", { name: "Ollama" })).toHaveCount(0);
   await page.getByRole("button", { name: "Cancel" }).click();
@@ -345,6 +350,66 @@ test("points users to Browser AI when the Relay server has no Ollama connection"
   await expect(page.getByRole("button", { name: "Connect provider" })).toHaveCount(0);
   await page.getByRole("button", { name: "Open chat" }).click();
   await expect(page.getByRole("button", { name: "Use Browser AI" })).toBeVisible();
+  await page.route("http://127.0.0.1:11434/api/tags", (route) => route.abort());
+  await page.getByLabel("Model and provider selection").click();
+  await page.getByRole("button", { name: "Connect local Ollama" }).click();
+  await expect(page.getByText(/allow local network access/)).toBeVisible();
+  await expect(page.getByLabel("Local model")).toHaveCount(0);
+});
+
+test("connects to loopback only on request, compares models and saves a local reply", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const calls: { model: string; options: { num_predict: number }; messages: { content: string }[] }[] = [];
+  let checks = 0;
+  await page.route("http://127.0.0.1:11434/api/tags", async (route) => {
+    checks++;
+    await route.fulfill({ json: { models: [{ name: "alpha" }, { name: "beta" }, { name: "cloud:cloud" }] } });
+  });
+  await page.route("http://127.0.0.1:11434/api/chat", async (route) => {
+    const request = route.request().postDataJSON();
+    calls.push(request);
+    await route.fulfill({ contentType: "application/x-ndjson", body:
+      JSON.stringify({ message: { content: request.model + " answer" } }) + "\n" +
+      JSON.stringify({ done: true, done_reason: "length", load_duration: 50000000 }) });
+  });
+  await register(page, "Local");
+  const picker = page.getByLabel("Model and provider selection");
+  await picker.click();
+  expect(checks).toBe(0);
+  await page.getByRole("button", { name: "Connect local Ollama" }).click();
+  const source = page.getByLabel("Local model");
+  await expect(source).toHaveValue("alpha");
+  await expect(source.locator("option")).toHaveCount(2);
+  await expect(page.getByLabel("Reply length")).toBeInViewport({ ratio: 1 });
+  await expect(page.getByRole("button", { name: "Send message" })).toBeInViewport({ ratio: 1 });
+  await source.selectOption("beta");
+  await page.setViewportSize({ width: 1410, height: 900 });
+  await page.getByRole("button", { name: "Compare models" }).click();
+  const dialog = page.getByRole("dialog", { name: "Compare models" });
+  await dialog.getByLabel("Prompt").fill("Compare this");
+  await dialog.getByRole("button", { name: "Compare", exact: true }).click();
+  await expect(dialog.getByRole("article", { name: "alpha" })).toContainText("alpha answer");
+  await expect(dialog.getByRole("article", { name: "beta" })).toContainText("beta answer");
+  expect(calls.map((call) => call.messages)).toEqual(Array(2).fill([{ role: "user", content: "Compare this" }]));
+  await dialog.getByRole("button", { name: "Close dialog" }).click();
+  await expect(page).not.toHaveURL(/\?chat=/);
+  await page.getByLabel("Reply length").selectOption("standard");
+  await page.getByLabel("Message Relay").fill("Local question");
+  await page.getByRole("button", { name: "Send message" }).click();
+  const reply = page.getByRole("article", { name: "Assistant response" });
+  await expect(reply).toContainText("beta answer");
+  await expect(reply).toContainText("Load 0.05 s");
+  expect(calls[2].options.num_predict).toBe(512);
+  await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeEnabled();
+  await page.reload();
+  await expect(reply).toContainText("Limit reached");
+  await expect(page.getByLabel("Reply timing")).toHaveCount(1);
+  expect(checks).toBe(1);
+  await page.getByLabel("Model and provider selection").click();
+  await page.getByRole("button", { name: "Connect local Ollama" }).click();
+  await expect(source).toHaveValue("alpha");
+  await page.getByRole("button", { name: "Disconnect local Ollama" }).click();
+  await expect(source).toHaveCount(0);
 });
 
 test("streams an Ollama response and keeps the conversation after reload", async ({ page }) => {
@@ -485,7 +550,7 @@ test("runs a browser model without a configured provider", async ({ page }) => {
   const device = prepared.request().postDataJSON().device;
   expect(["wasm", "webgpu"]).toContain(device);
   if (expectedDevice) expect(device).toBe(expectedDevice);
-  expect((await prepared.json()).max_output_tokens).toBe(device === "webgpu" ? 1024 : 512);
+  expect((await prepared.json()).max_output_tokens).toBe(128);
 
   const reply = page.getByRole("article", { name: "Assistant response" });
   const regeneration = page.getByRole("button", { name: "Regenerate response" });

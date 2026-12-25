@@ -1,5 +1,6 @@
-import { api, ApiError, type Message, type StreamEvent, type Thread, type Turn } from "./api";
+import { api, ApiError, type Message, type ReplyTiming, type StreamEvent, type Thread, type Turn } from "./api";
 import { browserModels, type BrowserModelId } from "./browser-models";
+import { generateLocally } from "./local-ollama";
 
 export type BrowserPrompt = { role: "system" | "user" | "assistant"; content: string };
 export type BrowserDevice = "wasm" | "webgpu";
@@ -26,7 +27,7 @@ type BrowserTurn = {
 };
 type BrowserStatus = "complete" | "stopped" | "interrupted";
 type BrowserReply = { status: BrowserStatus; message: Message | null; notice?: string };
-export const quickReplyTokens = 128;
+export const continuePrompt = "Continue from where you left off. Add only new information.";
 
 export function supportsBrowserAI() {
   return typeof Worker !== "undefined" && typeof WebAssembly !== "undefined"
@@ -118,14 +119,19 @@ export class BrowserModel {
 }
 
 export async function generateInBrowser(
-  model: BrowserModel, device: BrowserDevice, threadId: string | null, projectId: string | null, payload: Turn,
-  quickReply: boolean, signal: AbortSignal, emit: (event: StreamEvent) => void,
+  model: BrowserModel | string, device: BrowserDevice | "ollama", threadId: string | null, projectId: string | null,
+  payload: Turn, loadMs: number, continuing: boolean, signal: AbortSignal, emit: (event: StreamEvent) => void,
 ) {
   signal.throwIfAborted();
+  const preparing = performance.now();
   const path = threadId ? `/conversations/${threadId}/browser` : "/conversations/browser";
   const turn = await api<BrowserTurn>(path, "POST", {
-    ...payload, device, model: model.id, ...(threadId ? {} : { project_id: projectId }),
+    ...payload, device, model: typeof model === "string" ? model : model.id, ...(threadId ? {} : { project_id: projectId }),
   });
+  const generating = performance.now();
+  const timing: ReplyTiming = {
+    load_ms: loadMs, prepare_ms: Math.round(generating - preparing), generate_ms: 0, limited: false,
+  };
   const targetId = threadId ?? turn.conversation?.id;
   if (!targetId) throw new Error("Relay could not open the new conversation.");
   emit({ type: "start", conversation: turn.conversation });
@@ -135,35 +141,61 @@ export async function generateInBrowser(
   let content = "";
   let status: BrowserStatus = "complete";
   let issue: string | undefined;
-  let reachedLimit = false;
   try {
     const timed = AbortSignal.any([signal, AbortSignal.timeout(device === "wasm" ? 300_000 : 180_000)]);
     const prompts: BrowserPrompt[] = turn.system
       ? [{ role: "system", content: turn.system }, ...turn.messages]
       : turn.messages;
-    // The server reserves the full context budget. Only the local generation length changes.
-    const limit = quickReply ? Math.min(quickReplyTokens, turn.max_output_tokens) : turn.max_output_tokens;
     const latest = prompts.at(-1);
-    if (quickReply && latest?.role === "user") {
+    const previous = prompts.at(-2);
+    const resume = continuing && latest?.role === "user" && previous?.role === "assistant";
+    if (resume) {
+      latest.content = "Write the next part only. Start with a new point or example. Do not repeat the opening or summarize.";
+    } else if (payload.reply_length === "quick" && latest?.role === "user") {
       latest.content += "\n\nAnswer in one or two short sentences. Skip the introduction.";
     }
-    reachedLimit = await model.generate(prompts, limit, timed, (chunk) => {
+    // Hold only a matching opening while the model repeats the preceding answer.
+    const opening = resume ? previous.content.trimStart() : "";
+    let buffered = "";
+    let checking = Boolean(opening);
+    const append = (chunk: string) => {
       const text = chunk.replaceAll("\0", "");
+      if (content.length + text.length > 40000) throw new Error("The reply exceeded the workspace limit.");
       content += text;
       if (text) emit({ type: "delta", text });
-    });
-    if (!content.trim()) throw new Error("The browser model returned no visible text.");
+    };
+    const receive = (chunk: string) => {
+      if (!checking) return append(chunk);
+      buffered += chunk;
+      const candidate = buffered.trimStart();
+      if (opening.startsWith(candidate)) return;
+      checking = false;
+      let shared = 0;
+      while (shared < opening.length && opening[shared] === candidate[shared]) shared++;
+      const repeated = opening.slice(0, shared).match(/^.*[.!?](?=\s|$)/s)?.[0];
+      append(repeated ? candidate.slice(repeated.length).trimStart() : buffered);
+    };
+    if (typeof model === "string") {
+      const result = await generateLocally(model, prompts, turn.max_output_tokens, timed, receive);
+      timing.limited = result.limited;
+      timing.load_ms = result.load_ms;
+    } else {
+      timing.limited = await model.generate(prompts, turn.max_output_tokens, timed, receive);
+    }
+    if (checking && buffered.trim()) throw new Error("The model repeated its previous answer. Try a more specific follow-up.");
+    if (!content.trim()) throw new Error("The model returned no visible text.");
   } catch (cause) {
     status = signal.aborted ? "stopped" : "interrupted";
     if (status === "interrupted") {
       issue = cause instanceof DOMException && cause.name === "TimeoutError"
-        ? "The browser model reached the time limit."
-        : cause instanceof Error ? cause.message : "The browser model could not finish the response.";
+        ? "The model reached the time limit."
+        : cause instanceof Error ? cause.message : "The model could not finish the response.";
     }
   }
 
+  timing.generate_ms = Math.max(0, Math.round(performance.now() - generating) - (device === "ollama" ? timing.load_ms : 0));
   const replyPath = `/conversations/${targetId}/browser/${turn.generation_id}`;
-  const reply = { status, content };
+  const reply = { status, content, timing };
   let finished: BrowserReply;
   try {
     finished = await api<BrowserReply>(replyPath, "PUT", reply);
@@ -171,7 +203,7 @@ export async function generateInBrowser(
     if (cause instanceof ApiError && cause.status < 500) throw cause;
     finished = await api<BrowserReply>(replyPath, "PUT", reply);
   }
-  const limitNotice = reachedLimit && finished.status === "complete" && finished.message
+  const limitNotice = timing.limited && finished.status === "complete" && finished.message
     ? "Reply limit reached. Select Continue for the next part." : "";
   const notice = [finished.notice, limitNotice].filter(Boolean).join(" ");
   if (notice) emit({ type: "notice", message: notice });

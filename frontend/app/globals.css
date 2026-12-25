@@ -188,6 +188,12 @@ kbd { font: 11px/1 var(--font-body); padding: 4px 5px; border: 1px solid var(--l
 .user-content { background: var(--raised); border: 1px solid var(--line); padding: 11px 15px; border-radius: 15px 15px 4px 15px; white-space: pre-wrap; word-break: break-word; }
 .message-tools { display: flex; align-items: center; gap: 3px; color: var(--subtle); margin-top: 4px; }
 .message-tools .button-icon { width: 29px; height: 29px; }
+.reply-timing { display: block; color: var(--muted); margin-top: 10px; line-height: 1.6; }
+.reply-length { flex: none; max-width: 100px; padding: 6px 4px; border: 0; border-radius: 8px; font-size: 12px; color: var(--muted); background: var(--surface); }
+.comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.comparison-grid article { min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow-wrap: anywhere; }
+.comparison-grid article small { display: block; margin: 5px 0 12px; color: var(--muted); }
+.comparison-grid select { min-width: 0; }
 .message-status { display: inline-block; color: var(--warning); font-size: 12px; margin-top: 8px; }
 .markdown-content { color: var(--text); font-size: 15px; line-height: 1.72; overflow-wrap: anywhere; }
 .markdown-content > * + * { margin-top: 12px; }
@@ -208,7 +214,7 @@ kbd { font: 11px/1 var(--font-body); padding: 4px 5px; border: 1px solid var(--l
 .stream-caret { display: inline-block; vertical-align: baseline; margin-left: 3px; width: 7px; height: 13px; border-radius: 3px; background: var(--accent); animation: blink 1s infinite; }
 @keyframes blink { 50% { opacity: .25; } }
 .composer-dock { position: relative; padding: 13px 22px 22px; }
-.composer-wrap { max-width: var(--chat-width); margin: 0 auto; display: grid; gap: 8px; }
+.composer-wrap { max-width: var(--chat-width); margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .composer { border: 1px solid var(--line-strong); border-radius: 15px; background: var(--surface); box-shadow: 0 8px 28px #090a101b; padding: 10px; }
 .composer:focus-within { border-color: color-mix(in srgb, var(--accent) 49%, var(--line-strong)); }
 .composer textarea { display: block; padding: 5px 6px 0; min-height: 40px; max-height: 156px; width: 100%; resize: none; background: transparent; border: 0; color: var(--text); font-size: 15px; line-height: 1.5; }
@@ -382,6 +388,10 @@ button.row-link:hover strong { color: var(--accent); }
   .composer-dock { padding: 8px 10px 12px; }
   .model-menu { width: min(282px, calc(100vw - 128px)); max-height: 60dvh; overflow-y: auto; }
   .model-menu select, .model-popover, .model-popover summary span { min-width: 0; }
+  .comparison-grid { grid-template-columns: minmax(0, 1fr); }
+  .composer-actions { gap: 3px; }
+  .model-popover summary { padding: 0 4px; gap: 3px; }
+  .reply-length { max-width: 84px; }
   .auth-shell { grid-template-columns: 1fr; }
   .auth-story { border-right: none; border-bottom: 1px solid var(--line); min-height: 0; padding: 22px; }
   .auth-intro { padding: 24px 0 6px; }

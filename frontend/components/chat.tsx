@@ -9,10 +9,11 @@ import Markdown from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import {
-  api, errorText, generate, upload, type Attachment, type Message, type Project, type Provider,
+  api, errorText, generate, upload, type Attachment, type Message, type Project, type Provider, type ReplyLength,
   type Route, type StreamEvent, type Thread, type ThreadDetail, type Turn, type User,
 } from "@/lib/api";
-import { BrowserModel, generateInBrowser, quickReplyTokens, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
+import { BrowserModel, continuePrompt, generateInBrowser, supportsBrowserAI, type BrowserDevice } from "@/lib/browser-ai";
+import { installedModels } from "@/lib/local-ollama";
 import { browserModels, defaultBrowserModel, isBrowserModelId, type BrowserModelId } from "@/lib/browser-models";
 import type { TransferKind } from "@/lib/external";
 import { Button } from "./ui/button";
@@ -21,6 +22,7 @@ import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
 import { acceptedFiles, DocumentPreview } from "./panels";
 import { RenameForm } from "./forms";
 import { PromptTemplates } from "./prompt-templates";
+import { CompareModels } from "./compare-models";
 
 type Props = {
   user: User; threadId: string | null; project?: Project; providers: Provider[]; revision: number;
@@ -62,6 +64,10 @@ function MessageBody({ message, live, onCopy, onEdit, onRegenerate, onBranch, on
         <FileText size={14} />[{source.label}] {source.filename}
       </button>)}</div>}
     {message.status !== "complete" && <span className="message-status">{message.status === "stopped" ? "Generation stopped" : "Response interrupted"}</span>}
+    {message.timing && <small className="reply-timing" aria-label="Reply timing">
+      Load {(message.timing.load_ms / 1000).toFixed(2)} s · Prepare {(message.timing.prepare_ms / 1000).toFixed(2)} s ·
+      Generate {(message.timing.generate_ms / 1000).toFixed(2)} s{message.timing.limited && " · Limit reached"}
+    </small>}
     {!live && <div className="message-tools">
       {onContinue && <Button variant="ghost" size="sm" onClick={onContinue} disabled={busy}>Continue <ArrowRight size={14} /></Button>}
       <Button size="icon" variant="ghost" title="Copy message" aria-label="Copy message" onClick={async () => {
@@ -91,9 +97,14 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [route, setRoute] = useState<Route | null>(null);
   const [automatic, setAutomatic] = useState(user.auto_route);
   const browserPreference = `relay-browser-ai-${user.id}`;
-  const quickPreference = `relay-quick-reply-${user.id}`;
-  const [quickReply, setQuickReply] = useState(() =>
-    typeof window === "undefined" || window.localStorage.getItem(quickPreference) !== "false");
+  const [chosenLength, setLength] = useState<ReplyLength | undefined>(() =>
+    typeof window !== "undefined" && window.localStorage.getItem(`relay-quick-reply-${user.id}`) === "false"
+      ? "detailed" : undefined);
+  const [installed, setInstalled] = useState<string[]>([]);
+  const [directModel, setDirectModel] = useState("");
+  const [connecting, setConnecting] = useState(false);
+  const [connectionError, setConnectionError] = useState("");
+  const [compareOpen, setCompareOpen] = useState(false);
   const [browserSelection, setBrowserSelection] = useState<BrowserModelId | null>(() => {
     const stored = typeof window !== "undefined" ? window.localStorage.getItem(browserPreference) : null;
     if (stored === "true") return defaultBrowserModel;
@@ -128,10 +139,20 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const activeProviders = providers.filter((provider) => provider.enabled && (!user.local_models_only || provider.kind === "ollama"));
   const selected = activeProviders.find((provider) => provider.id === providerId) || activeProviders[0];
   const selectedModel = selected?.models.find((model) => model.id === modelId) || selected?.models[0];
-  const canSend = browserSelected ? supportsBrowserAI() : Boolean(automatic ? activeProviders.length : selectedModel);
+  const onDevice = browserSelected || Boolean(directModel);
+  const localOnly = onDevice || (!automatic && selected?.kind === "ollama");
+  const length = chosenLength ?? (localOnly ? "quick" : undefined);
+  const canSend = browserSelected ? supportsBrowserAI() : Boolean(directModel || (automatic ? activeProviders.length : selectedModel));
   const remote = detail?.generation_active && !busy;
   const locked = busy || Boolean(remote);
   const messages = detail?.messages || [];
+  const lastMessage = messages.at(-1);
+  const continuationProvider = activeProviders.find((provider) => provider.kind === "ollama" &&
+    provider.name === lastMessage?.provider && provider.models.some((model) => model.id === lastMessage?.model));
+  const canContinue = !draft && !pending.length && lastMessage?.role === "assistant" && (
+    browserSelected ? lastMessage.provider === "Browser AI" && lastMessage.model === browserInfo.name :
+    directModel ? lastMessage.provider === "Ollama on this device" && lastMessage.model === directModel && lastMessage.timing?.limited :
+    Boolean(continuationProvider && lastMessage.timing?.limited && (automatic || selected?.id === continuationProvider.id)));
   const title = detail?.conversation.title || "New chat";
 
   useEffect(() => () => {
@@ -230,7 +251,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   }
 
   function selectBrowserModel(id: BrowserModelId | null) {
-    if (working.current || id === browserSelection) return;
+    if (working.current || (id === browserSelection && !directModel)) return;
+    setDirectModel("");
     preparation.current?.controller.abort();
     preparation.current = null;
     browserModel.current?.close();
@@ -241,6 +263,23 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     window.localStorage.setItem(browserPreference, id ?? "false");
     setError("");
     if (id) preloadBrowserModel(id);
+  }
+
+  async function connectOllama() {
+    setConnecting(true);
+    setConnectionError("");
+    try {
+      const names = await installedModels(AbortSignal.timeout(15_000));
+      if (!names.length) throw new Error("No local models found. Install a model in Ollama and try again.");
+      if (working.current) return;
+      setInstalled(names);
+      selectBrowserModel(null);
+      setDirectModel(names[0]);
+    } catch (cause) {
+      setConnectionError(cause instanceof TypeError
+        ? `Start Ollama, allow local network access, and set OLLAMA_ORIGINS to ${window.location.origin}.`
+        : errorText(cause));
+    } finally { setConnecting(false); }
   }
 
   async function branch(messageId: string) {
@@ -264,24 +303,27 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     return true;
   }
 
-  async function run(action: Turn["action"], content?: string, messageId?: string) {
-    if (working.current || locked) return;
+  async function run(action: Turn["action"], content?: string, messageId?: string, continuing = false) {
+    if (working.current || locked || connecting || compareOpen) return;
     if (!canSend) {
       setError(browserSelected ? "This browser cannot run Browser AI." : "Choose Browser AI or enable an AI provider.");
       return;
     }
     const local = browserSelection ? (browserModel.current ??= new BrowserModel(browserSelection)) : null;
-    const controller = local ? new AbortController() : null;
+    const controller = onDevice ? new AbortController() : null;
     browserAbort.current = controller;
     working.current = true; setBusy(true); setRunning(true); setError(""); setNotice(""); setLive(""); setRoute(null);
     setStarted(false); nearBottom.current = true;
     let targetId = threadId;
     let accepted = false;
     let requestOpened = false;
-    let device: BrowserDevice | null = null;
+    let device: BrowserDevice | "ollama" = "ollama";
+    let loadMs = 0;
     try {
       if (local && controller) {
+        const start = performance.now();
         device = await prepareBrowserModel(local);
+        loadMs = Math.round(performance.now() - start);
         controller.signal.throwIfAborted();
       }
       function openNewThread(conversation: Thread) {
@@ -291,7 +333,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         setDetail({ conversation, messages: [], summary: "", generation_active: false });
       }
       // Attachments need a conversation ID before upload.
-      if (!targetId && (!local || pending.length)) {
+      if (!targetId && (!onDevice || pending.length)) {
         openNewThread(await api<Thread>("/conversations", "POST", { project_id: project?.id || null }));
       }
       const attached: Attachment[] = [];
@@ -302,7 +344,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           if (!item.uploaded) setPending((current) => current.map((row, i) => i === index ? { ...row, uploaded: saved } : row));
         }
       }
-      const payload: Turn = { action, content, message_id: messageId, document_ids: attached.map((item) => item.id) };
+      const payload: Turn = { action, content, message_id: messageId, document_ids: attached.map((item) => item.id),
+        reply_length: length };
       const onEvent = (event: StreamEvent) => {
         if (event.type === "start") {
           if (event.conversation) openNewThread(event.conversation);
@@ -331,11 +374,14 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         }
       };
       requestOpened = true;
-      if (local && controller && device) {
-        await generateInBrowser(local, device, targetId, project?.id || null, payload, quickReply, controller.signal, onEvent);
+      if (controller) {
+        await generateInBrowser(local ?? directModel, device, targetId, project?.id || null, payload,
+          loadMs, continuing, controller.signal, onEvent);
       } else if (targetId) {
-        await generate(targetId, { ...payload, automatic,
-          ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
+        const resume = continuing && continuationProvider;
+        await generate(targetId, { ...payload, automatic: resume ? false : automatic,
+          ...(resume ? { provider_id: resume.id, model: lastMessage?.model }
+            : automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
       }
     } catch (cause) {
       if (controller?.signal.aborted && cause === controller.signal.reason) {
@@ -438,9 +484,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           {messages.map((message, index) => <MessageBody key={message.id} message={message} busy={locked || branching} last={index === messages.length - 1}
             onCopy={copy} showDocument={setPreview} onEdit={message.role === "user" ? () => setEditing(message) : undefined}
             onBranch={threadId && message.id !== "pending-user" ? () => void branch(message.id) : undefined}
-            onContinue={index === messages.length - 1 && message.role === "assistant" && browserSelected &&
-              message.provider === "Browser AI" && message.model === browserInfo.name && !draft && !pending.length
-              ? () => void run("send", "Continue from where you left off. Add only new information.") : undefined}
+            onContinue={index === messages.length - 1 && canContinue ? () => void run("send", continuePrompt, undefined, true) : undefined}
             onRegenerate={message.role === "user" || messages[index - 1]?.role === "user"
               ? () => void run("regenerate", undefined, message.id) : undefined} />)}
           {live && <MessageBody message={{ id: "live", role: "assistant", content: live, status: "complete",
@@ -455,7 +499,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         <FormError value={error} />
         {browserSelected && browserLoading && <div className="route-note" role="status">{browserLoading}</div>}
         {notice && <div className="route-note" role="status"><GitBranch size={15} />{notice}</div>}
-        {!activeProviders.length && !browserSelected && <div className="provider-hint"><CircleHelp size={15} />
+        {!activeProviders.length && !onDevice && <div className="provider-hint"><CircleHelp size={15} />
           <button type="button" title={`First use downloads ${browserInfo.download}`}
             onClick={() => selectBrowserModel(defaultBrowserModel)}>Use Browser AI <ArrowRight size={14} /></button>
           <button type="button" onClick={showProviders}>Connect a model</button>
@@ -486,34 +530,34 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
             <div className="composer-divider" />
             <details className="menu-popover model-popover">
               <summary aria-label="Model and provider selection" title={browserSelected ? `Browser AI · ${browserInfo.name}` : undefined}>
-                {browserSelected ? <Cpu size={17} /> : <GitBranch size={17} />}
-                <span>{browserSelected ? `${browserInfo.name}${browserDevice
+                {onDevice ? <Cpu size={17} /> : <GitBranch size={17} />}
+                <span>{directModel || (browserSelected ? `${browserInfo.name}${browserDevice
                   ? ` · Ready (${browserDevice === "webgpu" ? "GPU" : "CPU"})` : browserLoading ? " · Loading" : ""}`
-                  : automatic ? "Auto routing" : selectedModel?.id || "Choose model"}</span><ChevronDown size={14} /></summary>
+                  : automatic ? "Auto routing" : selectedModel?.id || "Choose model")}</span><ChevronDown size={14} /></summary>
               <div className="popover-content model-menu">
-                <label>Model source<select aria-label="Model source" className="field-input" value={browserSelection ?? "provider"}
-                  disabled={locked} onChange={(event) => {
+                <label>Model source<select aria-label="Model source" className="field-input" value={directModel ? "ollama" : browserSelection ?? "provider"}
+                  disabled={locked || connecting} onChange={(event) => {
                     const value = event.target.value;
-                    selectBrowserModel(isBrowserModelId(value) ? value : null);
+                    if (value === "ollama") {
+                      selectBrowserModel(null);
+                      setDirectModel(installed[0]);
+                    } else selectBrowserModel(isBrowserModelId(value) ? value : null);
                   }}>
                   <option value="provider">Connected providers</option>
+                  {!!installed.length && <option value="ollama">Ollama on this device</option>}
                   <optgroup label="Browser AI">
                     {Object.entries(browserModels).map(([id, model]) => <option key={id} value={id}>
                       {model.name}{model.gpuOnly ? " (WebGPU)" : ""}
                     </option>)}
                   </optgroup>
                 </select></label>
-                {browserSelected ? <>
+                {directModel ? <label>Local model<select className="field-input" value={directModel} disabled={locked}
+                  onChange={(event) => setDirectModel(event.target.value)}>
+                  {installed.map((name) => <option key={name} value={name}>{name}</option>)}
+                </select></label> : browserSelected ? <>
                   <small className="browser-model-hint">{canSend
                     ? `Runs on this device without an API key. First use downloads ${browserInfo.download}.`
                     : "Update your browser to use Browser AI."}</small>
-                  <label className="settings-toggle"><span><strong>Quick reply</strong>
-                    <small>Up to {quickReplyTokens} tokens. Use Continue for more.</small></span>
-                    <input type="checkbox" aria-label="Quick reply" className="switch" checked={quickReply} disabled={locked}
-                      onChange={(event) => {
-                        setQuickReply(event.target.checked);
-                        window.localStorage.setItem(quickPreference, String(event.target.checked));
-                      }} /></label>
                 </> : <>
                   <label className="settings-toggle"><span><strong>Automatic routing</strong><small>Use provider priority and availability</small></span>
                     <input type="checkbox" aria-label="Automatic routing" className="switch" checked={automatic} disabled={locked}
@@ -530,17 +574,38 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
                     </select></label>
                   </>}
                 </>}
+                {!installed.length ? <>
+                  <button type="button" disabled={locked || connecting} onClick={() => void connectOllama()}>
+                    <Cpu size={16} />{connecting ? "Checking Ollama…" : "Connect local Ollama"}
+                  </button>
+                  <small className="browser-model-hint">Allow this tab to send chat context to Ollama on your PC.</small>
+                  <FormError value={connectionError} />
+                </> : <button type="button" disabled={locked} onClick={() => {
+                  setInstalled([]); setDirectModel(""); setConnectionError("");
+                }}>Disconnect local Ollama</button>}
+                <button type="button" disabled={locked || connecting || !!browserLoading || (!supportsBrowserAI() && installed.length < 2)}
+                  onClick={(event) => {
+                    event.currentTarget.closest("details")?.removeAttribute("open");
+                    browserModel.current?.close(); setBrowserDevice(null);
+                    setCompareOpen(true);
+                  }}><GitBranch size={16} />Compare models</button>
               </div>
             </details>
             <span className="topbar-spacer" />
+            <select className="reply-length" aria-label="Reply length" value={length ?? ""} disabled={locked}
+              onChange={(event) => setLength((event.target.value || undefined) as ReplyLength | undefined)}>
+              {!localOnly && <option value="">Default</option>}
+              <option value="quick">Quick</option><option value="standard">Standard</option><option value="detailed">Detailed</option>
+            </select>
             {locked ? <Button type="button" size="icon" className="send-button" title="Stop generation" aria-label="Stop generation"
-              disabled={stopping || !(started || remote || browserSelected)} onClick={() => void stop()}><Square size={16} fill="currentColor" /></Button> :
+              disabled={stopping || !(started || remote || onDevice)} onClick={() => void stop()}><Square size={16} fill="currentColor" /></Button> :
               <Button type="submit" size="icon" className="send-button" title="Send message" aria-label="Send message"
-                disabled={loading || !canSend || !(draft.trim() || pending.length)}><ArrowUp size={20} /></Button>}
+                disabled={loading || connecting || !canSend || !(draft.trim() || pending.length)}><ArrowUp size={20} /></Button>}
           </div>
         </form>
       </div>
     </div>
+    {compareOpen && <CompareModels installed={installed} initial={draft} length={length ?? "quick"} close={() => setCompareOpen(false)} />}
     {editing && <Modal title="Edit and resend" description="Resending replaces later messages and removes memories learned from the replaced turns." close={() => setEditing(null)}>
       <form className="editor-form" onSubmit={(event) => {
         event.preventDefault(); const text = String(new FormData(event.currentTarget).get("content")).trim();

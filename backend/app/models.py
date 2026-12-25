@@ -8,6 +8,13 @@ ModelID = Annotated[str, StringConstraints(
     strip_whitespace=True, min_length=1, max_length=150, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:/-]*$"
 )]
 ProviderKind = Literal["openai", "anthropic", "gemini", "ollama"]
+BROWSER_MODELS = {
+    "gemma-3-270m": "Gemma 3 270M",
+    "qwen3-0.6b": "Qwen3 0.6B",
+    "qwen2.5-1.5b": "Qwen2.5 1.5B",
+    "qwen2.5-coder-1.5b": "Qwen2.5 Coder 1.5B",
+}
+REPLY_LIMITS = {"quick": 128, "standard": 512, "detailed": 1024}
 
 
 class Input(BaseModel):
@@ -125,6 +132,7 @@ class MemoryInput(MemoryContent):
 
 
 class TurnInput(Input):
+    reply_length: Literal["quick", "standard", "detailed"] | None = None
     action: Literal["send", "regenerate", "edit"] = "send"
     content: str = Field(default="", max_length=24000)
     message_id: UUID | None = None
@@ -156,8 +164,8 @@ class GenerateInput(TurnInput):
 
 
 class BrowserTurnInput(TurnInput):
-    device: Literal["wasm", "webgpu"] = "wasm"
-    model: Literal["gemma-3-270m", "qwen3-0.6b", "qwen2.5-1.5b", "qwen2.5-coder-1.5b"] = "gemma-3-270m"
+    device: Literal["wasm", "webgpu", "ollama"] = "wasm"
+    model: ModelID = "gemma-3-270m"
 
     @property
     def requires_webgpu(self) -> bool:
@@ -165,6 +173,12 @@ class BrowserTurnInput(TurnInput):
 
     @model_validator(mode="after")
     def validate_browser_device(self):
+        if self.device == "ollama":
+            if "model" not in self.model_fields_set or "/" in self.model or self.model.endswith(("-cloud", ":cloud")):
+                raise ValueError("Choose an installed local Ollama model.")
+            return self
+        if self.model not in BROWSER_MODELS:
+            raise ValueError("Choose a supported browser model.")
         if self.device != "webgpu" and self.requires_webgpu:
             raise ValueError("This browser model requires WebGPU.")
         return self
@@ -177,7 +191,15 @@ class NewBrowserTurnInput(BrowserTurnInput):
     document_ids: list[UUID] = Field(default_factory=list, max_length=0)
 
 
+class ReplyTiming(Input):
+    load_ms: int = Field(ge=0, le=3_600_000)
+    prepare_ms: int = Field(ge=0, le=3_600_000)
+    generate_ms: int = Field(ge=0, le=3_600_000)
+    limited: bool = False
+
+
 class BrowserReplyInput(Input):
+    timing: ReplyTiming | None = None
     content: str = Field(default="", max_length=40000)
     status: Literal["complete", "stopped", "interrupted"]
 

@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages(conversation_id, sequence);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS timing jsonb;
 
 CREATE TABLE IF NOT EXISTS browser_generations (
     id uuid PRIMARY KEY,
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS browser_generations (
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'complete', 'stopped', 'interrupted'))
 );
 ALTER TABLE browser_generations ADD COLUMN IF NOT EXISTS model text NOT NULL DEFAULT 'Gemma 3 270M';
+ALTER TABLE browser_generations ADD COLUMN IF NOT EXISTS provider text NOT NULL DEFAULT 'Browser AI';
 CREATE INDEX IF NOT EXISTS browser_generations_conversation ON browser_generations(conversation_id);
 CREATE INDEX IF NOT EXISTS browser_generations_user_message ON browser_generations(user_message_id);
 
