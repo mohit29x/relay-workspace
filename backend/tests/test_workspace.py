@@ -576,6 +576,44 @@ def test_context_transfer_isolation_and_usage():
     run(exercise())
 
 
+def test_first_browser_turn_creates_one_owned_conversation():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                await register(owner, "First turn")
+                await register(other, "Other user")
+                project = response_json(await owner.post("/api/projects", json={
+                    "name": "Launch", "instructions": "Use the launch checklist.",
+                }), 201)
+                payload = {"project_id": project["id"], "content": "What is next?", "model": "qwen3-0.6b"}
+                endpoint = "/api/conversations/browser"
+                assert (await other.post(endpoint, json=payload)).status_code == 404
+                assert (await owner.post(endpoint, json={**payload, "document_ids": [str(uuid4())]})).status_code == 422
+                assert response_json(await other.get("/api/conversations")) == []
+                assert response_json(await owner.get("/api/conversations")) == []
+                turn = response_json(await owner.post(endpoint, json=payload), 201)
+                thread = turn["conversation"]
+                assert thread["project_id"] == project["id"] and thread["title"] == payload["content"]
+                assert "Use the launch checklist." in turn["system"]
+                assert turn["messages"] == [{"role": "user", "content": payload["content"]}]
+                path = f"/api/conversations/{thread['id']}"
+                finish = f"{path}/browser/{turn['generation_id']}"
+                reply = {"status": "complete", "content": "Check the release date."}
+                assert (await other.put(finish, json=reply)).status_code == 404
+                assert response_json(await owner.put(finish, json=reply))["message"]["model"] == "Qwen3 0.6B"
+                saved = response_json(await owner.get(path))
+                assert not saved["generation_active"]
+                assert [item["content"] for item in saved["messages"]] == [payload["content"], reply["content"]]
+                assert len(response_json(await owner.get("/api/conversations"))) == 1
+
+    run(exercise())
+
+
 def test_browser_turns_transfer_context_and_save_once():
     settings = integration_settings()
 

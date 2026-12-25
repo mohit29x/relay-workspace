@@ -146,14 +146,18 @@ async def conversations(request: Request, project_id: UUID | None = None,
               user["id"], project_id, project_id))
 
 
+async def insert_conversation(conn, user_id, data: ConversationInput):
+    await require_project(conn, user_id, data.project_id)
+    return await one(conn, f"""
+        INSERT INTO conversations (id, user_id, project_id, title) VALUES (%s, %s, %s, %s)
+        RETURNING {THREAD_PUBLIC}
+    """, (uuid4(), user_id, data.project_id, data.title))
+
+
 @router.post("/conversations", status_code=201)
 async def create_conversation(data: ConversationInput, request: Request, user=Depends(current_user)):
     async with request.app.state.db.connection() as conn:
-        await require_project(conn, user["id"], data.project_id)
-        return await one(conn, f"""
-            INSERT INTO conversations (id, user_id, project_id, title) VALUES (%s, %s, %s, %s)
-            RETURNING {THREAD_PUBLIC}
-        """, (uuid4(), user["id"], data.project_id, data.title))
+        return await insert_conversation(conn, user["id"], data)
 
 
 @router.get("/conversations/{thread_id}")

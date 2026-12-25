@@ -280,26 +280,28 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         device = await prepareBrowserModel(local);
         controller.signal.throwIfAborted();
       }
-      let selectedThread = detail?.conversation;
-      if (!targetId) {
-        selectedThread = await api<Thread>("/conversations", "POST", { project_id: project?.id || null });
-        targetId = selectedThread.id;
+      function openNewThread(conversation: Thread) {
+        targetId = conversation.id;
         skipThread.current = targetId;
-        setThread(selectedThread);
-        setDetail({ conversation: selectedThread, messages: [], summary: "", generation_active: false });
+        setThread(conversation);
+        setDetail({ conversation, messages: [], summary: "", generation_active: false });
+      }
+      // Attachments need a conversation ID before upload.
+      if (!targetId && (!local || pending.length)) {
+        openNewThread(await api<Thread>("/conversations", "POST", { project_id: project?.id || null }));
       }
       const attached: Attachment[] = [];
       if (action === "send") {
         for (const [index, item] of pending.entries()) {
-          const saved = item.uploaded || await upload(item.file, project?.id || null, targetId);
+          const saved = item.uploaded || await upload(item.file, project?.id || null, targetId ?? undefined);
           attached.push(saved);
           if (!item.uploaded) setPending((current) => current.map((row, i) => i === index ? { ...row, uploaded: saved } : row));
         }
       }
-      const target = targetId;
       const payload: Turn = { action, content, message_id: messageId, document_ids: attached.map((item) => item.id) };
       const onEvent = (event: StreamEvent) => {
         if (event.type === "start") {
+          if (event.conversation) openNewThread(event.conversation);
           accepted = true; setStarted(true);
           if (action === "send") { setDraft(""); setPending([]); }
           setDetail((old) => {
@@ -326,9 +328,9 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       };
       requestOpened = true;
       if (local && controller && device) {
-        await generateInBrowser(local, device, target, payload, controller.signal, onEvent);
-      } else {
-        await generate(target, { ...payload, automatic,
+        await generateInBrowser(local, device, targetId, project?.id || null, payload, controller.signal, onEvent);
+      } else if (targetId) {
+        await generate(targetId, { ...payload, automatic,
           ...(automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
       }
     } catch (cause) {

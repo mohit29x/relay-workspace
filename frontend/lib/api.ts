@@ -52,7 +52,7 @@ export type Generate = Turn & {
   automatic: boolean; provider_id?: string; model?: string;
 };
 export type StreamEvent =
-  | { type: "start" }
+  | { type: "start"; conversation?: Thread }
   | ({ type: "route" } & Route)
   | { type: "delta"; text: string }
   | { type: "notice" | "error"; message: string }

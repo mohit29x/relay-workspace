@@ -1,4 +1,4 @@
-import { api, ApiError, type Message, type StreamEvent, type Turn } from "./api";
+import { api, ApiError, type Message, type StreamEvent, type Thread, type Turn } from "./api";
 import { browserModels, type BrowserModelId } from "./browser-models";
 
 export type BrowserPrompt = { role: "system" | "user" | "assistant"; content: string };
@@ -14,6 +14,7 @@ export type ModelEvent =
   | { type: "error"; message: string };
 
 type BrowserTurn = {
+  conversation?: Thread;
   generation_id: string;
   provider: string;
   model: string;
@@ -115,13 +116,17 @@ export class BrowserModel {
 }
 
 export async function generateInBrowser(
-  model: BrowserModel, device: BrowserDevice, threadId: string, payload: Turn, signal: AbortSignal,
+  model: BrowserModel, device: BrowserDevice, threadId: string | null, projectId: string | null, payload: Turn, signal: AbortSignal,
   emit: (event: StreamEvent) => void,
 ) {
   signal.throwIfAborted();
-  const path = `/conversations/${threadId}/browser`;
-  const turn = await api<BrowserTurn>(path, "POST", { ...payload, device, model: model.id });
-  emit({ type: "start" });
+  const path = threadId ? `/conversations/${threadId}/browser` : "/conversations/browser";
+  const turn = await api<BrowserTurn>(path, "POST", {
+    ...payload, device, model: model.id, ...(threadId ? {} : { project_id: projectId }),
+  });
+  const targetId = threadId ?? turn.conversation?.id;
+  if (!targetId) throw new Error("Relay could not open the new conversation.");
+  emit({ type: "start", conversation: turn.conversation });
   emit({ type: "route", provider: turn.provider, model: turn.model, fallback: false });
   if (turn.notice) emit({ type: "notice", message: turn.notice });
 
@@ -148,7 +153,7 @@ export async function generateInBrowser(
     }
   }
 
-  const replyPath = `${path}/${turn.generation_id}`;
+  const replyPath = `/conversations/${targetId}/browser/${turn.generation_id}`;
   const reply = { status, content };
   let finished: BrowserReply;
   try {

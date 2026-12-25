@@ -16,9 +16,9 @@ from .adapters import ProviderError, make_adapter
 from .auth import current_user
 from .db import many, one
 from .memory import RECENT_TURNS, build_transfer, latest_capacity, learn, summarize, tokens
-from .models import BrowserReplyInput, BrowserTurnInput, GenerateInput
+from .models import BrowserReplyInput, BrowserTurnInput, ConversationInput, GenerateInput, NewBrowserTurnInput
 from .providers import adapter_error, cloud_models_paused, record_failure, record_success
-from .workspace import require_thread
+from .workspace import THREAD_PUBLIC, insert_conversation, require_thread
 
 router = APIRouter(prefix="/api/conversations")
 logger = logging.getLogger(__name__)
@@ -51,9 +51,9 @@ def options(providers, data, preferred, content, attachments):
     return sorted(candidates, key=lambda item: (*ranking(item[1]), item[0]["priority"]))
 
 
-async def prepare(conn, user, thread_id, data):
-    thread = await require_thread(conn, user["id"], thread_id, lock=True)
-    if thread["generation_active"]:
+async def prepare(conn, user, thread_id, data, *, new_thread=None):
+    thread = new_thread or await require_thread(conn, user["id"], thread_id, lock=True)
+    if thread.get("generation_active"):
         raise HTTPException(409, "A response is already generating for this conversation.")
     doc_ids = list(dict.fromkeys(data.document_ids))
     if doc_ids:
@@ -102,7 +102,8 @@ async def prepare(conn, user, thread_id, data):
         attachments = await many(conn, "SELECT document_id FROM message_documents WHERE message_id = %s",
                                  (message["id"],))
         doc_ids = [row["document_id"] for row in attachments]
-    await summarize(conn, thread_id)
+    if not new_thread:
+        await summarize(conn, thread_id)
     generation = uuid4()
     title = " ".join(message["content"].split())
     if len(title) > 55:
@@ -112,6 +113,8 @@ async def prepare(conn, user, thread_id, data):
             title = CASE WHEN title = 'New conversation' THEN %s ELSE title END, updated_at = now()
         WHERE id = %s RETURNING *
     """, (generation, title or "Document conversation", thread_id))
+    if new_thread:
+        return thread, message, [message], doc_ids
     recent = await many(conn, """
         SELECT role, content FROM messages WHERE conversation_id = %s ORDER BY sequence DESC LIMIT %s
     """, (thread_id, RECENT_TURNS))
@@ -370,14 +373,26 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
                              headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
 
 
+@router.post("/browser", status_code=201)
+async def start_new_browser(data: NewBrowserTurnInput, request: Request, user=Depends(current_user)):
+    return await prepare_browser_turn(request.app.state, user, data, project_id=data.project_id)
+
+
 @router.post("/{thread_id}/browser", status_code=201)
 async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Request, user=Depends(current_user)):
-    state = request.app.state
+    return await prepare_browser_turn(request.app.state, user, data, thread_id=thread_id)
+
+
+async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=None):
     model = BROWSER_MODELS[data.model]
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
     async with state.db.connection() as conn:
-        thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data)
+        new_thread = None
+        if thread_id is None:
+            new_thread = await insert_conversation(conn, user["id"], ConversationInput(project_id=project_id))
+            thread_id = new_thread["id"]
+        thread, message, recent, doc_ids = await prepare(conn, user, thread_id, data, new_thread=new_thread)
         generation_id = thread["generation_id"]
         await conn.execute("""
             INSERT INTO browser_generations (id, conversation_id, user_message_id, model)
@@ -407,17 +422,24 @@ async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Reques
                 SELECT id FROM conversations WHERE id = %s AND generation_id = %s FOR UPDATE
             """, (thread_id, generation_id))
             if active:
-                await conn.execute("UPDATE browser_generations SET status = 'interrupted' WHERE id = %s",
-                                   (generation_id,))
-                await release_generation(conn, thread_id)
+                if new_thread:
+                    await conn.execute("DELETE FROM conversations WHERE id = %s AND user_id = %s",
+                                       (thread_id, user["id"]))
+                else:
+                    await conn.execute("UPDATE browser_generations SET status = 'interrupted' WHERE id = %s",
+                                       (generation_id,))
+                    await release_generation(conn, thread_id)
         raise
     notice = transfer.warning
     if context.shortened:
         detail = "The latest message was shortened to fit the browser model’s context window."
         notice = f"{notice} {detail}" if notice else detail
-    return {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": model,
-            "system": context.system.strip(), "messages": context.messages, "notice": notice,
-            "max_output_tokens": max_output}
+    result = {"generation_id": generation_id, "provider": BROWSER_PROVIDER, "model": model,
+              "system": context.system.strip(), "messages": context.messages, "notice": notice,
+              "max_output_tokens": max_output}
+    if new_thread:
+        result["conversation"] = {key: thread[key] for key in THREAD_PUBLIC.split(", ")}
+    return result
 
 
 async def save_browser_reply(conn, thread, run, status, content):

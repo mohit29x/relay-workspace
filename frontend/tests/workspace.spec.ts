@@ -92,6 +92,11 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
     Object.defineProperty(window, "Worker", { value: ModelWorker });
   });
   await register(page, "Preload");
+  const starts: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && path.startsWith("/api/conversations")) starts.push(path);
+  });
   await page.getByRole("button", { name: "Use Browser AI" }).click();
   const picker = page.getByLabel("Model and provider selection");
   await expect(picker).toContainText("Loading");
@@ -102,6 +107,8 @@ test("preloads Browser AI and shares the same load with Send", async ({ page }) 
   await page.evaluate(() => window.dispatchEvent(new Event("relay-test-model-ready")));
   await expect(picker).toContainText("Ready");
   await expect(page.getByRole("article", { name: "Assistant response" })).toContainText("Preloaded reply.");
+  expect(starts).toEqual(["/api/conversations/browser"]);
+  await expect(page).toHaveURL(/\?chat=/);
   await expect(page.locator("html")).toHaveAttribute("data-model-loads", "1");
   await picker.click();
   const source = page.getByRole("combobox", { name: "Model source" });

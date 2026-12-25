@@ -170,6 +170,13 @@ class BrowserTurnInput(TurnInput):
         return self
 
 
+class NewBrowserTurnInput(BrowserTurnInput):
+    project_id: UUID | None = None
+    action: Literal["send"] = "send"
+    message_id: None = None
+    document_ids: list[UUID] = Field(default_factory=list, max_length=0)
+
+
 class BrowserReplyInput(Input):
     content: str = Field(default="", max_length=40000)
     status: Literal["complete", "stopped", "interrupted"]
