@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -77,7 +78,9 @@ class Adapter:
         return {}
 
     def model_ids(self, body):
-        return [model["id"] for model in body.get("data", [])]
+        if not isinstance(body, dict) or not isinstance(body.get("data", []), list):
+            raise ProviderError("The provider returned an invalid model list.", retryable=True)
+        return [model["id"] for model in body.get("data", []) if isinstance(model, dict) and isinstance(model.get("id"), str)]
 
     async def check(self):
         response = await self.client.get(
@@ -94,7 +97,13 @@ class Adapter:
             lines = response.aiter_lines() if ndjson else sse_data(response)
             async for line in lines:
                 if line:
-                    yield None if line == "[DONE]" else json.loads(line)
+                    if line == "[DONE]":
+                        yield None
+                    else:
+                        event = json.loads(line)
+                        if not isinstance(event, dict):
+                            raise ProviderError("The provider returned an invalid streaming event.", retryable=True)
+                        yield event
 
 
 class OpenAI(Adapter):
@@ -103,7 +112,9 @@ class OpenAI(Adapter):
         return {"Authorization": f"Bearer {self.key}"}
 
     async def stream(self, model, context, max_output):
-        role = "developer" if model.startswith(("gpt-5", "gpt-6", "o")) else "system"
+        role = "developer" if model.startswith(("gpt-5", "gpt-6")) or (
+            re.match(r"^o[1-9]", model) and not model.startswith(("o1-mini", "o1-preview"))
+        ) else "system"
         async for event in self.events("/chat/completions", {
             "model": model,
             "messages": [{"role": role, "content": context.system}, *context.messages],
@@ -161,8 +172,11 @@ class Gemini(Adapter):
         return {"x-goog-api-key": self.key}
 
     def model_ids(self, body):
+        if not isinstance(body, dict) or not isinstance(body.get("models", []), list):
+            raise ProviderError("The provider returned an invalid model list.", retryable=True)
         return [entry["name"].removeprefix("models/") for entry in body.get("models", [])
-                if "generateContent" in entry.get("supportedGenerationMethods", [])]
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                and "generateContent" in entry.get("supportedGenerationMethods", [])]
 
     async def stream(self, model, context, max_output):
         contents = [
@@ -199,7 +213,10 @@ class Ollama(Adapter):
     model_path = "/api/tags"
 
     def model_ids(self, body):
-        return [entry["name"] for entry in body.get("models", [])]
+        if not isinstance(body, dict) or not isinstance(body.get("models", []), list):
+            raise ProviderError("The provider returned an invalid model list.", retryable=True)
+        return [entry["name"] for entry in body.get("models", [])
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
 
     async def stream(self, model, context, max_output):
         async for event in self.events("/api/chat", {

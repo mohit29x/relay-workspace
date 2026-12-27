@@ -3,7 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Copy, Download, ExternalLink, Upload } from "lucide-react";
 import { api, errorText, type Project, type Thread } from "@/lib/api";
-import { contextText, suggestedWebsites, type ContextArchive, type Website } from "@/lib/external";
+import { contextText, hostnameOf, suggestedWebsites, type ContextArchive, type Website } from "@/lib/external";
 import { FormError, Modal } from "./shared";
 import { Button } from "./ui/button";
 import { Input, Textarea } from "./ui/input";
@@ -76,7 +76,7 @@ export function ContextExport({ threads, projects, current, close, handoff }: De
     : "Review your context, then copy it into an AI website or save it as a Relay archive."} wide close={close}>
     {handoff && <div className="editor-form context-handoff">
       <label>AI website<select className="field-input" value={website?.url ?? ""} onChange={(event) => setWebsiteUrl(event.target.value)}>
-        {destinations.map((site) => <option key={site.url} value={site.url}>{site.name} · {new URL(site.url).hostname}</option>)}
+        {destinations.map((site) => <option key={site.url} value={site.url}>{site.name} · {hostnameOf(site.url)}</option>)}
       </select></label>
       <FormError value={websiteError} />
     </div>}
@@ -150,11 +150,17 @@ export function ContextImport({ threads, projects, current, close, saved, source
       archive = { format: "relay-context", version: 1, title, messages };
     }
     setBusy(true); setError("");
+    const body = {
+      archive, conversation_id: destination || null, project_id: destination ? null : project || null,
+      source: source || null, restore_memories: format === "archive" && form.has("memories"),
+    };
+    if (new TextEncoder().encode(JSON.stringify(body)).length > 256 * 1024) {
+      setBusy(false);
+      setError("This import exceeds the 256 KiB request limit. Shorten the message or archive and try again.");
+      return;
+    }
     try {
-      saved(await api<Thread>("/context/import", "POST", {
-        archive, conversation_id: destination || null, project_id: destination ? null : project || null,
-        source: source || null, restore_memories: format === "archive" && form.has("memories"),
-      }));
+      saved(await api<Thread>("/context/import", "POST", body));
     } catch (cause) { setError(errorText(cause)); }
     finally { setBusy(false); }
   }

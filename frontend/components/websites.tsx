@@ -3,7 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Download, Edit3, ExternalLink, Globe, Plus, Trash2, Upload } from "lucide-react";
 import { api, errorText } from "@/lib/api";
-import { suggestedWebsites, type TransferKind, type Website, type WebsiteInput } from "@/lib/external";
+import { hostnameOf, suggestedWebsites, type TransferKind, type Website, type WebsiteInput } from "@/lib/external";
 import { Confirm, FormError, Modal, Spinner } from "./shared";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -92,7 +92,7 @@ export function WebsitesPanel({ transfer, running }: { transfer: (mode: Transfer
     </div> : !sites ? <Spinner label="Loading websites…" /> : sites.length ? <div className="data-list">
       {sites.map((site) => <div className="data-row" key={site.id}>
         <span className="entity-icon"><Globe size={17} /></span>
-        <span className="row-link"><strong>{site.name}</strong><small>{new URL(site.url).hostname}</small></span>
+        <span className="row-link"><strong>{site.name}</strong><small>{hostnameOf(site.url)}</small></span>
         <div className="row-actions">
           <OpenWebsite site={site} />
           <Button size="icon" variant="ghost" aria-label={`Edit ${site.name}`} onClick={() => setDraft(site)}><Edit3 size={15} /></Button>

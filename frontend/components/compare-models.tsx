@@ -16,9 +16,22 @@ type Result = { answer: string; error?: string; seconds?: number; limited?: bool
 export function CompareModels({ installed, length, initial, close }: {
   installed: string[]; length: ReplyLength; initial: string; close: () => void;
 }) {
+  const [hasWebGpu, setHasWebGpu] = useState<boolean | null>(null);
+  useEffect(() => {
+    let active = true;
+    const gpu = (navigator as Navigator & {
+      gpu?: { requestAdapter(options: { powerPreference: "high-performance" }): Promise<{ info?: { isFallbackAdapter?: boolean } } | null> };
+    }).gpu;
+    if (!gpu) { setHasWebGpu(false); return; }
+    void gpu.requestAdapter({ powerPreference: "high-performance" })
+      .then((adapter) => { if (active) setHasWebGpu(Boolean(adapter && !adapter.info?.isFallbackAdapter)); })
+      .catch(() => { if (active) setHasWebGpu(false); });
+    return () => { active = false; };
+  }, []);
   const models = [
     ...installed.map((name) => ({ id: `ollama:${name}`, name })),
-    ...Object.entries(browserModels).filter(() => supportsBrowserAI())
+    ...Object.entries(browserModels)
+      .filter(([, model]) => supportsBrowserAI() && (!model.gpuOnly || hasWebGpu === true))
       .map(([id, model]) => ({ id, name: model.name })),
   ];
   const [first, setFirst] = useState(models[0]?.id || "");

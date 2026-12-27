@@ -20,6 +20,11 @@ export const suggestedWebsites: WebsiteInput[] = [
   { name: "Gemini", url: "https://gemini.google.com/app" },
 ];
 
+export function hostnameOf(url: string) {
+  try { return new URL(url).hostname; }
+  catch { return url; }
+}
+
 export function contextText(archive: ContextArchive) {
   const sections = [`# ${archive.title}`];
   if (archive.notes) sections.push(`## Conversation notes\n\n${archive.notes}`);

@@ -8,7 +8,7 @@ from pydantic import AnyHttpUrl, ConfigDict, Field, field_validator, model_valid
 
 from .auth import current_user
 from .db import many, one
-from .memory import summarize
+from .memory import EmbeddingError, summarize
 from .models import Input, MemoryContent, Name
 from .workspace import THREAD_PUBLIC, require_project, require_thread
 
@@ -165,6 +165,21 @@ async def export_context(thread_id: UUID, request: Request, include_memories: bo
     return archive
 
 
+def merge_notes(incoming: str, existing: str, limit: int = 12_000) -> str:
+    if not existing:
+        return incoming[:limit]
+    if not incoming:
+        return existing[:limit]
+    combined = f"{incoming}\n\n{existing}"
+    if len(combined) <= limit:
+        return combined
+    # Preserve both the incoming notes and the most recent tail of the existing summary.
+    sep = "\n\n"
+    existing_keep = min(len(existing), max(limit // 2, limit - len(incoming) - len(sep)))
+    incoming_keep = min(len(incoming), limit - existing_keep - len(sep))
+    return f"{incoming[:incoming_keep].rstrip()}{sep}{existing[-existing_keep:].lstrip()}"
+
+
 @router.post("/context/import", status_code=201)
 async def import_context(data: ContextImport, request: Request, user=Depends(current_user)):
     state = request.app.state
@@ -172,15 +187,23 @@ async def import_context(data: ContextImport, request: Request, user=Depends(cur
         raise HTTPException(429, "Try importing again in a minute.")
     owner = user["id"]
     archive = data.archive
+    memory_embeddings: list[str | None] = [None] * len(archive.memories)
+    if data.restore_memories and archive.memories:
+        try:
+            memory_embeddings = await state.embedder.encode(
+                [f"{item.title}\n{item.content}" for item in archive.memories]
+            )
+        except EmbeddingError:
+            memory_embeddings = [None] * len(archive.memories)
     async with state.db.connection() as conn:
         if data.conversation_id:
             thread = await require_thread(conn, owner, data.conversation_id, lock=True)
             if thread["generation_active"]:
                 raise HTTPException(409, "Stop the active response before importing into this conversation.")
             if archive.notes:
-                notes = "\n\n".join(part for part in (archive.notes, thread["summary"]) if part)
+                notes = merge_notes(archive.notes, thread["summary"])
                 await conn.execute("UPDATE conversations SET summary = %s WHERE id = %s",
-                                   (notes[:12_000], thread["id"]))
+                                   (notes, thread["id"]))
         else:
             await require_project(conn, owner, data.project_id)
             thread = await one(conn, """
@@ -199,14 +222,15 @@ async def import_context(data: ContextImport, request: Request, user=Depends(cur
         if data.restore_memories:
             async with conn.cursor() as cursor:
                 await cursor.executemany("""
-                    INSERT INTO memories (id, user_id, project_id, title, content, category)
-                    SELECT %s, %s, %s::uuid, %s, %s, %s
+                    INSERT INTO memories (id, user_id, project_id, title, content, category, embedding)
+                    SELECT %s, %s, %s::uuid, %s, %s, %s, %s::vector
                     WHERE NOT EXISTS (
                         SELECT 1 FROM memories WHERE user_id = %s AND project_id IS NOT DISTINCT FROM %s::uuid
                             AND lower(content) = lower(%s) AND category = %s
                     )
-                """, [(uuid4(), owner, thread["project_id"], item.title, item.content, item.category,
-                       owner, thread["project_id"], item.content, item.category) for item in archive.memories])
+                """, [(uuid4(), owner, thread["project_id"], item.title, item.content, item.category, embedding,
+                       owner, thread["project_id"], item.content, item.category)
+                      for item, embedding in zip(archive.memories, memory_embeddings, strict=True)])
         await summarize(conn, thread["id"])
         return await one(conn, f"""
             UPDATE conversations SET updated_at = now() WHERE id = %s RETURNING {THREAD_PUBLIC}

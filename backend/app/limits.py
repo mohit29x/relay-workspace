@@ -40,10 +40,11 @@ class Limits:
                     await conn.execute("DELETE FROM rate_limit_buckets WHERE expires_at < %s", (now - 600,))
                     self.cleanup_at = now + 600
             return row["count"] <= limit
+        bucket_key = f"{key}:{seconds}"
         async with self.lock:
-            previous, count = self.local.get(key, (0, 0))
+            previous, count = self.local.get(bucket_key, (0, 0))
             if len(self.local) > 2048:
                 self.local = {entry: value for entry, value in self.local.items() if value[0] > now}
             count = count + 1 if previous == expires else 1
-            self.local[key] = (expires, count)
+            self.local[bucket_key] = (expires, count)
             return count <= limit

@@ -211,11 +211,14 @@ export function Workspace() {
   }
 
   async function logout() {
-    await api("/auth/logout", "POST");
-    session.current = null;
-    setUser(null); setWorkspaceReady(false); setThread(null); setDraftProject(null); setProjectId(null);
-    setThreads([]); setProjects([]); setProviders([]); setMemories([]); setDocuments([]);
-    setRunning(false); setSearch(false); setTransfer(null); setPage("chat"); rememberThread(null);
+    try {
+      await api("/auth/logout", "POST");
+    } finally {
+      session.current = null;
+      setUser(null); setWorkspaceReady(false); setThread(null); setDraftProject(null); setProjectId(null);
+      setThreads([]); setProjects([]); setProviders([]); setMemories([]); setDocuments([]);
+      setRunning(false); setSearch(false); setTransfer(null); setPage("chat"); rememberThread(null);
+    }
   }
 
   if (!authReady) return <div className="startup"><Mark /><Spinner label="Opening Relay…" /></div>;
@@ -288,7 +291,7 @@ export function Workspace() {
           {page === "providers" && <ProvidersPanel providers={providers} localOnly={user.local_models_only}
             ollamaConfigured={ollamaConfigured} openChat={() => navigate("chat")} refresh={updateWorkspace} />}
           {page === "websites" && <WebsitesPanel running={running} transfer={(mode) => setTransfer({ mode })} />}
-          {page === "usage" && <UsagePanel providers={providers} />}
+          {page === "usage" && <UsagePanel providers={providers} localOnly={user.local_models_only} ollamaConfigured={ollamaConfigured} />}
           {page === "settings" && <SettingsPanel user={user} update={setUser} theme={theme} setTheme={setTheme} logout={logout} />}
         </div>
       </>}

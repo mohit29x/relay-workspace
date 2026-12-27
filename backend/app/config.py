@@ -18,6 +18,7 @@ class Settings:
     max_upload_mib: int = 10
     generation_timeout: int = 480
     use_database_rate_limits: bool = False
+    trust_proxy_headers: bool = False
 
     @classmethod
     def from_env(cls):
@@ -30,7 +31,7 @@ class Settings:
             ),
             credential_key=os.environ["CREDENTIAL_KEY"],
             redis_url=os.getenv("REDIS_URL") or os.getenv("KV_URL"),
-            cookie_secure=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+            cookie_secure=os.getenv("COOKIE_SECURE", "true" if hosted else "false").lower() == "true",
             origins=tuple(item.strip().rstrip("/") for item in os.getenv(
                 "WORKSPACE_ORIGINS", ",".join(cls.origins)
             ).split(",") if item.strip()),
@@ -41,4 +42,5 @@ class Settings:
             max_upload_mib=4 if hosted else cls.max_upload_mib,
             generation_timeout=220 if hosted else cls.generation_timeout,
             use_database_rate_limits=hosted,
+            trust_proxy_headers=os.getenv("TRUST_PROXY_HEADERS", "true" if hosted else "false").lower() == "true",
         )

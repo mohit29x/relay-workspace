@@ -102,9 +102,12 @@ async def record_success(state, provider):
 
 
 async def record_failure(state, provider, error):
+    provider_level = bool(error.retryable or error.disables or error.cooldown > 0)
+    next_status = "rate_limited" if error.cooldown else "unavailable"
     async with state.db.connection() as conn:
         return await one(conn, f"""
-            UPDATE providers SET availability = %s,
+            UPDATE providers SET
+                availability = CASE WHEN %s THEN %s ELSE availability END,
                 failures = CASE WHEN %s THEN failures + 1 ELSE failures END,
                 unavailable_until = CASE
                     WHEN %s > 0 THEN now() + %s * interval '1 second'
@@ -113,7 +116,7 @@ async def record_failure(state, provider, error):
                     ELSE unavailable_until END,
                 last_checked_at = now()
             WHERE id = %s AND kind = %s AND secret IS NOT DISTINCT FROM %s RETURNING {PUBLIC}
-        """, ("rate_limited" if error.cooldown else "unavailable", error.retryable,
+        """, (provider_level, next_status, error.retryable,
               error.cooldown, error.cooldown, error.disables, error.retryable,
               provider["id"], provider["kind"], provider["secret"]))
 
@@ -148,7 +151,7 @@ async def check_provider(provider_id: UUID, request: Request, user=Depends(curre
         raise HTTPException(429, "Try checking connections again in a minute.")
     try:
         models = await make_adapter(state.http, state.settings, state.cipher, provider).check()
-    except (ProviderError, httpx.HTTPError, InvalidToken, ValueError, KeyError, TypeError) as exc:
+    except (ProviderError, httpx.HTTPError, InvalidToken, ValueError, KeyError, TypeError, AttributeError) as exc:
         error = adapter_error(exc)
         return {"ok": False, "message": str(error), "models": [],
                 "provider": await record_failure(state, provider, error)}

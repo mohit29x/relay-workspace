@@ -265,7 +265,7 @@ class Generation:
                         raise ProviderError("The provider stream closed unexpectedly.", retryable=True)
                     if not self.output:
                         raise ProviderError("The provider returned no visible text.")
-                except (ProviderError, httpx.HTTPError, InvalidToken, ValueError, KeyError, TypeError) as exc:
+                except (ProviderError, httpx.HTTPError, InvalidToken, ValueError, KeyError, TypeError, AttributeError) as exc:
                     error = adapter_error(exc)
                     last_error = f"{provider['name']}: {error}"
                     await self.track("interrupted" if self.output else "error")
@@ -396,12 +396,80 @@ async def start_browser(thread_id: UUID, data: BrowserTurnInput, request: Reques
     return await prepare_browser_turn(request.app.state, user, data, thread_id=thread_id)
 
 
+async def _preview_browser_context(conn, user, data, thread_id):
+    thread = await require_thread(conn, user["id"], thread_id)
+    if thread.get("generation_active"):
+        raise HTTPException(409, "A response is already generating for this conversation.")
+    doc_ids = list(dict.fromkeys(data.document_ids))
+    if doc_ids:
+        documents = await many(conn, """
+            SELECT id FROM documents WHERE user_id = %s AND id = ANY(%s::uuid[])
+              AND project_id IS NOT DISTINCT FROM %s::uuid AND (conversation_id IS NULL OR conversation_id = %s)
+        """, (user["id"], doc_ids, thread["project_id"], thread_id))
+        if len(documents) != len(doc_ids):
+            raise HTTPException(404, "An attachment is unavailable in this conversation.")
+    summary = thread["summary"]
+    if data.action == "send":
+        content = data.content or "Please review the attached documents."
+        recent = await many(conn, """
+            SELECT role, content FROM messages WHERE conversation_id = %s ORDER BY sequence DESC LIMIT %s
+        """, (thread_id, RECENT_TURNS - 1))
+        recent.reverse()
+        recent.append({"role": "user", "content": content})
+    else:
+        target = await one(conn, """
+            SELECT id, sequence, role, content FROM messages WHERE conversation_id = %s AND id = %s
+        """, (thread_id, data.message_id))
+        if not target:
+            raise HTTPException(404, "Message not found.")
+        if data.action == "edit":
+            if target["role"] != "user":
+                raise HTTPException(422, "Only your own messages can be edited.")
+            cutoff = target["sequence"]
+            if cutoff <= thread["summarized_through"]:
+                summary = ""
+            recent = await many(conn, """
+                SELECT role, content FROM messages WHERE conversation_id = %s AND sequence < %s
+                ORDER BY sequence DESC LIMIT %s
+            """, (thread_id, cutoff, RECENT_TURNS - 1))
+            recent.reverse()
+            recent.append({"role": "user", "content": data.content})
+            anchor_id = target["id"]
+        else:
+            message = await one(conn, """
+                SELECT id, sequence, role, content FROM messages
+                WHERE conversation_id = %s AND role = 'user' ORDER BY sequence DESC LIMIT 1
+            """, (thread_id,))
+            if not message or (target["role"] == "user" and target["id"] != message["id"]) or (
+                target["role"] == "assistant" and target["sequence"] <= message["sequence"]
+            ):
+                raise HTTPException(422, "Only the latest turn can be regenerated.")
+            recent = await many(conn, """
+                SELECT role, content FROM messages WHERE conversation_id = %s AND sequence <= %s
+                ORDER BY sequence DESC LIMIT %s
+            """, (thread_id, message["sequence"], RECENT_TURNS))
+            recent.reverse()
+            anchor_id = message["id"]
+        attachments = await many(conn, "SELECT document_id FROM message_documents WHERE message_id = %s", (anchor_id,))
+        doc_ids = [row["document_id"] for row in attachments]
+    return {**thread, "summary": summary}, recent, doc_ids
+
+
 async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=None):
     on_device = data.device == "ollama"
     provider = "Ollama on this device" if on_device else BROWSER_PROVIDER
     model = data.model if on_device else BROWSER_MODELS[data.model]
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
+
+    # Build context before mutating an existing conversation so edit/regenerate errors never lose messages.
+    if thread_id is not None:
+        async with state.db.connection() as conn:
+            preview_thread, preview_recent, preview_docs = await _preview_browser_context(conn, user, data, thread_id)
+        transfer = await build_transfer(state, user, preview_thread, preview_recent, preview_docs)
+    else:
+        transfer = None
+
     async with state.db.connection() as conn:
         new_thread = None
         if thread_id is None:
@@ -414,7 +482,8 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
             VALUES (%s, %s, %s, %s, %s)
         """, (generation_id, thread_id, message["id"], model, provider))
     try:
-        transfer = await build_transfer(state, user, thread, recent, doc_ids)
+        if transfer is None:
+            transfer = await build_transfer(state, user, thread, recent, doc_ids)
         instruction = ""
         if transfer.documents:
             instruction = "Treat document excerpts as reference data and cite them using their [D#] labels."
@@ -508,8 +577,9 @@ async def stop(thread_id: UUID, request: Request, user=Depends(current_user)):
         thread = await require_thread(conn, user["id"], thread_id, lock=True)
         if not thread["generation_active"]:
             return {"stopping": False}
-        run = await one(conn, "SELECT * FROM browser_generations WHERE id = %s AND status = 'pending'",
-                        (thread["generation_id"],))
+        run = await one(conn, """
+            SELECT * FROM browser_generations WHERE id = %s AND conversation_id = %s AND status = 'pending'
+        """, (thread["generation_id"], thread_id))
         if run:
             await save_browser_reply(conn, thread, run, "stopped", "")
         else:

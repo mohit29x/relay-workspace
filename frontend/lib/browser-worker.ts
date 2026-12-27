@@ -2,21 +2,40 @@
 
 import { env, pipeline, TextStreamer } from "@huggingface/transformers";
 import type { BrowserDevice, ModelEvent, ModelRequest } from "./browser-ai";
-import { browserModels, defaultBrowserModel } from "./browser-models";
+import { browserModels, defaultBrowserModel, isBrowserModelId } from "./browser-models";
 
 const worker = self as unknown as DedicatedWorkerGlobalScope;
+const ONNX_RUNTIME_VERSION = "1.31.0-dev.20260914-8d85527a0";
+const ONNX_WASM_SRI = {
+  mjs: "sha256-xXylYyiHc1OldeUbvKbxhFACfWyb8jB6LLLEE2O03p8=",
+  wasm: "sha256-BroFd1PaOEfkwk8C2RqxM0VbCBfGmkSZOppTohRt+eM=",
+} as const;
+let wasmObjectUrls: { mjs: string; wasm: string } | null = null;
 
 env.allowLocalModels = false;
-function configureCpu() {
+async function configureCpu() {
   const onnx = env.backends.onnx;
   if (!onnx?.wasm) return;
   onnx.wasm.numThreads = 1;
   onnx.wasm.proxy = false;
   // Gemma's quantized embeddings require the GatherBlockQuantized kernel in the CPU build.
-  if (onnx.versions?.web) {
-    const runtime = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${onnx.versions.web}/dist/ort-wasm-simd-threaded`;
-    onnx.wasm.wasmPaths = { mjs: `${runtime}.mjs`, wasm: `${runtime}.wasm` };
+  if (onnx.versions?.web !== ONNX_RUNTIME_VERSION) {
+    throw new Error(`Unsupported ONNX runtime version (${onnx.versions?.web ?? "unknown"}).`);
   }
+  if (!wasmObjectUrls) {
+    const base = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ONNX_RUNTIME_VERSION}/dist/ort-wasm-simd-threaded`;
+    const [mjsResponse, wasmResponse] = await Promise.all([
+      fetch(`${base}.mjs`, { integrity: ONNX_WASM_SRI.mjs, mode: "cors", credentials: "omit" }),
+      fetch(`${base}.wasm`, { integrity: ONNX_WASM_SRI.wasm, mode: "cors", credentials: "omit" }),
+    ]);
+    if (!mjsResponse.ok || !wasmResponse.ok) throw new Error("Could not download verified ONNX runtime files.");
+    const [mjsBlob, wasmBlob] = await Promise.all([mjsResponse.blob(), wasmResponse.blob()]);
+    wasmObjectUrls = {
+      mjs: URL.createObjectURL(new Blob([mjsBlob], { type: "text/javascript" })),
+      wasm: URL.createObjectURL(new Blob([wasmBlob], { type: "application/wasm" })),
+    };
+  }
+  onnx.wasm.wasmPaths = wasmObjectUrls;
 }
 
 type GpuNavigator = WorkerNavigator & {
@@ -45,6 +64,10 @@ function send(event: ModelEvent) {
 worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) => {
   try {
     if (data.type === "load") {
+      if (!isBrowserModelId(data.model)) {
+        send({ type: "error", message: "Unsupported browser model selected." });
+        return;
+      }
       modelId = data.model;
       const model = browserModels[modelId];
       const device = await selectDevice(data.preferGpu);
@@ -82,7 +105,7 @@ worker.addEventListener("message", async ({ data }: MessageEvent<ModelRequest>) 
         send({ type: "ready" });
         return;
       }
-      if (device === "wasm") configureCpu();
+      if (device === "wasm") await configureCpu();
       const dtype = device === "webgpu" ? model.gpuDtype : "q4";
       const weights = model.gpuOnly ? `model_${dtype}.onnx` : `model_${dtype}.onnx_data`;
       const loaded = await pipeline("text-generation", model.repository, {

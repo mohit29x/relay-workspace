@@ -97,9 +97,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [route, setRoute] = useState<Route | null>(null);
   const [automatic, setAutomatic] = useState(user.auto_route);
   const browserPreference = `relay-browser-ai-${user.id}`;
-  const [chosenLength, setLength] = useState<ReplyLength | undefined>(() =>
-    typeof window !== "undefined" && window.localStorage.getItem(`relay-quick-reply-${user.id}`) === "false"
-      ? "detailed" : undefined);
+  const [chosenLength, setLength] = useState<ReplyLength | undefined>(undefined);
   const [installed, setInstalled] = useState<string[]>([]);
   const [directModel, setDirectModel] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -133,6 +131,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const working = useRef(false);
   const browserModel = useRef<BrowserModel | null>(null);
   const browserAbort = useRef<AbortController | null>(null);
+  const streamAbort = useRef<AbortController | null>(null);
   const preparation = useRef<{ controller: AbortController; promise: Promise<BrowserDevice> } | null>(null);
   const skipThread = useRef<string | null>(null);
   const nearBottom = useRef(true);
@@ -149,14 +148,15 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const lastMessage = messages.at(-1);
   const continuationProvider = activeProviders.find((provider) => provider.kind === "ollama" &&
     provider.name === lastMessage?.provider && provider.models.some((model) => model.id === lastMessage?.model));
-  const canContinue = !draft && !pending.length && lastMessage?.role === "assistant" && (
+  const canContinue = !draft && !pending.length && lastMessage?.role === "assistant" && Boolean(lastMessage.timing?.limited) && (
     browserSelected ? lastMessage.provider === "Browser AI" && lastMessage.model === browserInfo.name :
-    directModel ? lastMessage.provider === "Ollama on this device" && lastMessage.model === directModel && lastMessage.timing?.limited :
-    Boolean(continuationProvider && lastMessage.timing?.limited && (automatic || selected?.id === continuationProvider.id)));
+    directModel ? lastMessage.provider === "Ollama on this device" && lastMessage.model === directModel :
+    Boolean(continuationProvider && (automatic || selected?.id === continuationProvider.id)));
   const title = detail?.conversation.title || "New chat";
 
   useEffect(() => () => {
     browserAbort.current?.abort();
+    streamAbort.current?.abort();
     preparation.current?.controller.abort();
     browserModel.current?.close();
   }, []);
@@ -379,9 +379,11 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
           loadMs, continuing, controller.signal, onEvent);
       } else if (targetId) {
         const resume = continuing && continuationProvider;
+        const abort = new AbortController();
+        streamAbort.current = abort;
         await generate(targetId, { ...payload, automatic: resume ? false : automatic,
           ...(resume ? { provider_id: resume.id, model: lastMessage?.model }
-            : automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent);
+            : automatic ? {} : { provider_id: selected?.id, model: selectedModel?.id }) }, onEvent, abort.signal);
       }
     } catch (cause) {
       if (controller?.signal.aborted && cause === controller.signal.reason) {
@@ -400,6 +402,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
       }
       if (accepted || targetId !== threadId) void refresh();
       browserAbort.current = null;
+      streamAbort.current = null;
       if (local && !local.ready) setBrowserDevice(null);
       working.current = false;
       setLive(""); setBusy(false); setStarted(false); setStopping(false); setRunning(false);

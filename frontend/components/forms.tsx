@@ -24,6 +24,7 @@ function FormDialog({ title, description, children, close, save, wide = false }:
   const [error, setError] = useState("");
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError("");
     try { await save(new FormData(event.currentTarget)); }

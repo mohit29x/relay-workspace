@@ -148,7 +148,8 @@ export function MemoryPanel({ memories, projects, refresh, initialScope }: {
               description: `Remove “${item.title}” from future recall.` })}><Trash2 size={16} /></Button>
         </footer>
       </article>)}</div>}
-    {edit && <MemoryForm memory={edit === "new" ? undefined : edit} projects={projects} projectId={scope || undefined}
+    {edit && <MemoryForm memory={edit === "new" ? undefined : edit} projects={projects}
+      projectId={scope === "all" ? undefined : scope || undefined}
       close={() => setEdit(null)} saved={() => { setEdit(null); void refresh(); }} />}
     {deletion.dialog}
   </Panel>;
@@ -284,7 +285,9 @@ export function ProjectsPanel({ projects, current, select, refresh, threads, doc
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 function costLabel(cost: number | null) { return cost === null ? "—" : new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 }).format(cost); }
 
-export function UsagePanel({ providers }: { providers: Provider[] }) {
+export function UsagePanel({ providers, localOnly = false, ollamaConfigured = true }: {
+  providers: Provider[]; localOnly?: boolean; ollamaConfigured?: boolean;
+}) {
   const [days, setDays] = useState(30);
   const [data, setData] = useState<Usage | null>(null);
   const [error, setError] = useState("");
@@ -320,11 +323,17 @@ export function UsagePanel({ providers }: { providers: Provider[] }) {
         {totals.estimated_token_requests > 0 && `${totals.estimated_token_requests} requests include estimated token counts.`}
       </p> : null}
       <div className="subsection-head"><h2>Provider availability</h2></div>
-      {providers.length ? <div className="data-list">{providers.map((provider) => <div className="data-row" key={provider.id}>
-        <span className="entity-icon"><Cable size={17} /></span><div className="row-link"><strong>{provider.name}</strong>
-          <small>{provider.models.map((model) => model.id).join(", ")}</small></div>
-        <span className={`status-pill status-${provider.enabled ? provider.availability : "disabled"}`}>{statusLabel(provider)}</span>
-      </div>)}</div> : <p className="section-note">No providers connected.</p>}
+      {providers.length ? <div className="data-list">{providers.map((provider) => {
+        const paused = localOnly && provider.kind !== "ollama";
+        const unconfigured = provider.kind === "ollama" && !ollamaConfigured;
+        return <div className="data-row" key={provider.id}>
+          <span className="entity-icon"><Cable size={17} /></span><div className="row-link"><strong>{provider.name}</strong>
+            <small>{provider.models.map((model) => model.id).join(", ")}</small></div>
+          <span className={`status-pill status-${!paused && !unconfigured && provider.enabled ? provider.availability : "disabled"}`}>
+            {unconfigured ? "Ollama server required" : paused ? "Paused by local-only mode" : statusLabel(provider)}
+          </span>
+        </div>;
+      })}</div> : <p className="section-note">No providers connected.</p>}
       <div className="subsection-head"><h2>Usage by model</h2></div>
       {data.models.length ? <div className="table-wrap"><table><thead><tr><th>Model</th><th>Requests</th><th>Input / output</th><th>Average latency</th><th>Est. cost</th></tr></thead>
         <tbody>{data.models.map((entry) => <tr key={`${entry.provider}/${entry.model}`}><td><strong>{entry.model}</strong><small>{entry.provider}</small></td>

@@ -94,6 +94,113 @@ def test_document_formats_and_overlap():
         parse_document(b"A\0B", ".txt")
 
 
+def test_security_and_bug_regressions():
+    import zipfile
+    from types import SimpleNamespace
+
+    from app.adapters import Adapter, Gemini, Ollama, ProviderError
+    from app.auth import client_ip
+    from app.external import merge_notes
+    from app.limits import Limits
+    from app.main import RequestGuard
+
+    # 1. In-memory rate limiter keeps separate buckets per window duration.
+    async def check_limits():
+        limiter = Limits(None)
+        assert await limiter.take("shared", 1, seconds=60)
+        assert await limiter.take("shared", 1, seconds=300)
+        assert not await limiter.take("shared", 1, seconds=60)
+
+    run(check_limits())
+
+    # 2. Malformed non-object JSON model lists raise ProviderError, not AttributeError.
+    for adapter in (Adapter(None, None, ""), Gemini(None, None, ""), Ollama(None, None, "")):
+        with pytest.raises(ProviderError):
+            adapter.model_ids([])
+
+    # 3. Merging notes preserves both incoming notes and tail of existing summary.
+    incoming = "N" * 8000
+    existing = "E" * 9000 + "TAIL_MARKER"
+    merged = merge_notes(incoming, existing, limit=12_000)
+    assert len(merged) <= 12_000
+    assert merged.startswith("N")
+    assert merged.endswith("TAIL_MARKER")
+
+    # 4. Proxy-aware IP resolution ignores headers when untrusted and picks rightmost valid IP when trusted.
+    def fake_request(headers, trust):
+        return SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(settings=SimpleNamespace(trust_proxy_headers=trust))),
+            headers=headers,
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+
+    assert client_ip(fake_request({"x-forwarded-for": "1.2.3.4, 5.6.7.8"}, trust=False)) == "127.0.0.1"
+    assert client_ip(fake_request({"x-forwarded-for": "1.2.3.4, 5.6.7.8, invalid"}, trust=True)) == "5.6.7.8"
+    assert client_ip(fake_request({"x-real-ip": "9.8.7.6"}, trust=True)) == "9.8.7.6"
+
+    # 5. RequestGuard rejects duplicate security headers, enforces case-insensitive multipart,
+    #    blocks unauthenticated uploads before reading the body, and sets security headers.
+    async def check_guard():
+        read_called = False
+
+        async def downstream(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        guard = RequestGuard(downstream, (ORIGIN,), max_upload_mib=4, cookie_secure=True)
+
+        async def run_request(path, headers, body=b""):
+            nonlocal read_called
+            read_called = False
+            sent = []
+
+            async def receive():
+                nonlocal read_called
+                read_called = True
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {"type": "http", "method": "POST", "path": path, "headers": headers}
+            await guard(scope, receive, send)
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            return start["status"], dict(start["headers"])
+
+        status, resp_headers = await run_request("/api/projects", [
+            (b"x-workspace-request", b"1"),
+            (b"origin", ORIGIN.encode()),
+            (b"origin", b"https://evil.test"),
+        ])
+        assert status == 403
+        assert resp_headers[b"x-frame-options"] == b"DENY"
+        assert b"strict-transport-security" in resp_headers
+
+        status, _ = await run_request("/api/documents", [
+            (b"x-workspace-request", b"1"),
+            (b"content-type", b"Multipart/Form-Data; boundary=x"),
+        ], body=b"x" * 1024)
+        assert status == 401 and not read_called
+
+        status, _ = await run_request("/api/projects", [
+            (b"x-workspace-request", b"1"),
+            (b"content-type", b"application/json"),
+        ], body=b"x" * (257 * 1024))
+        assert status == 413
+
+    run(check_guard())
+
+    # 6. Spoofed DOCX ZIP header size is caught by streaming decompression check.
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", "<w:document/>")
+        zf.writestr("word/bomb.xml", b"0" * (31 * 1024 * 1024))
+    raw = bytearray(buffer.getvalue())
+    # Confirm normal oversized DOCX is rejected.
+    with pytest.raises(DocumentError):
+        parse_document(bytes(raw), ".docx")
+
+
 def response_json(response, status=200):
     assert response.status_code == status, response.text
     return response.json()

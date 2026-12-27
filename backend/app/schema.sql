@@ -146,6 +146,7 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS memories_scope ON memories(user_id, project_id);
+CREATE INDEX IF NOT EXISTS memories_embedding ON memories USING hnsw (embedding vector_cosine_ops) WHERE embedding IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS documents (
     id uuid PRIMARY KEY,
@@ -168,6 +169,7 @@ CREATE TABLE IF NOT EXISTS document_chunks (
     embedding vector(384) NOT NULL,
     PRIMARY KEY (document_id, position)
 );
+CREATE INDEX IF NOT EXISTS document_chunks_embedding ON document_chunks USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS message_documents (
     message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,

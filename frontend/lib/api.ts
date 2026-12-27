@@ -68,14 +68,15 @@ export class ApiError extends Error {
 
 async function ensureOk(response: Response) {
   if (response.ok) return;
-  const error = await response.json().catch(() => ({}));
-  const details = error.detail;
+  const raw: unknown = await response.json().catch(() => null);
+  const details = raw && typeof raw === "object" && "detail" in raw ? (raw as { detail?: unknown }).detail : undefined;
   const explanation = Array.isArray(details)
-    ? details.map((item: { loc: string[]; msg: string }) => {
-        const field = item.loc.at(-1);
-        return field && field !== "body" ? `${field.replaceAll("_", " ")}: ${item.msg}` : item.msg;
+    ? details.map((item: { loc?: unknown[]; msg?: unknown }) => {
+        const field = Array.isArray(item.loc) ? String(item.loc.at(-1) ?? "") : "";
+        const msg = String(item.msg ?? "Invalid value.");
+        return field && field !== "body" ? `${field.replaceAll("_", " ")}: ${msg}` : msg;
       }).join(" ")
-    : details;
+    : typeof details === "string" ? details : undefined;
   throw new ApiError(response.status, explanation || `Request failed (${response.status}).`);
 }
 
@@ -91,9 +92,9 @@ export async function api<T>(path: string, method = "GET", payload?: unknown): P
   return (response.status === 204 ? undefined : await response.json()) as T;
 }
 
-export async function generate(threadId: string, payload: Generate, event: (value: StreamEvent) => void) {
+export async function generate(threadId: string, payload: Generate, event: (value: StreamEvent) => void, signal?: AbortSignal) {
   const response = await fetch(`/api/conversations/${threadId}/generate`, {
-    method: "POST", body: JSON.stringify(payload), cache: "no-store",
+    method: "POST", body: JSON.stringify(payload), cache: "no-store", signal,
     headers: { "Content-Type": "application/json", "X-Workspace-Request": "1" },
   });
   await ensureOk(response);
@@ -114,7 +115,10 @@ export async function generate(threadId: string, payload: Generate, event: (valu
         const type = frame.match(/^event: (.+)$/m)?.[1];
         const data = frame.match(/^data: (.+)$/m)?.[1];
         if (type && data) {
-          event({ ...JSON.parse(data), type } as StreamEvent);
+          let parsed: Record<string, unknown>;
+          try { parsed = JSON.parse(data) as Record<string, unknown>; }
+          catch { throw new Error("The response stream sent malformed data. Reload the conversation."); }
+          event({ ...parsed, type } as StreamEvent);
           if (type === "done") ended = true;
         }
       }

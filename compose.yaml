@@ -38,6 +38,7 @@ services:
       API_HOST: 0.0.0.0
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
       WORKSPACE_ORIGINS: ${WORKSPACE_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       EMBEDDING_CACHE: /cache/embeddings

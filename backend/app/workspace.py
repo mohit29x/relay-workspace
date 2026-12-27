@@ -132,7 +132,8 @@ async def conversations(request: Request, project_id: UUID | None = None,
             WHERE c.user_id = %s AND (%s::uuid IS NULL OR c.project_id = %s)
                 AND (f.search = '' OR strpos(lower(c.title), f.search) > 0 OR matching.snippet IS NOT NULL)
                 AND (f.from_date IS NULL OR c.updated_at >= (f.from_date::timestamp AT TIME ZONE f.zone))
-                AND (f.through_date IS NULL OR c.updated_at < ((f.through_date + 1)::timestamp AT TIME ZONE f.zone))
+                AND (f.through_date IS NULL OR f.through_date = DATE '9999-12-31'
+                     OR c.updated_at < ((CASE WHEN f.through_date < DATE '9999-12-31' THEN f.through_date + 1 END)::timestamp AT TIME ZONE f.zone))
                 AND (f.model = '' OR EXISTS (
                     SELECT 1 FROM messages m WHERE m.conversation_id = c.id
                         AND m.provider IS DISTINCT FROM 'Imported' AND strpos(lower(m.model), f.model) > 0
@@ -373,20 +374,24 @@ async def delete_memory(memory_id: UUID, request: Request, user=Depends(current_
 def parse_document(data, extension):
     if extension in TEXT_TYPES:
         return extract_text(data, extension)
+    keep = {
+        "SYSTEMROOT", "WINDIR", "PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONUTF8",
+        "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "VIRTUAL_ENV", "TMP", "TEMP", "TMPDIR",
+    }
     try:
         result = subprocess.run(
             [sys.executable, str(Path(__file__).with_name("extract.py")), extension],
             input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=18,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={key: value for key, value in os.environ.items() if key.upper() in {"SYSTEMROOT", "WINDIR", "PATH"}},
+            env={key: value for key, value in os.environ.items() if key.upper() in keep},
         )
     except subprocess.TimeoutExpired as exc:
         raise DocumentError("The document took too long to parse. Try a smaller file.") from exc
     if result.returncode == 2:
-        raise DocumentError(result.stdout.decode())
+        raise DocumentError(result.stdout.decode("utf-8", errors="replace"))
     if result.returncode:
         raise DocumentError("The document is corrupt or exceeded the parser limits.")
-    return result.stdout.decode()
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def split_text(text, size=1150, overlap=150):

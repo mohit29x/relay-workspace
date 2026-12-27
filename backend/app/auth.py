@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import ipaddress
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -39,9 +40,26 @@ async def current_user(request: Request):
     return user
 
 
+def client_ip(request: Request) -> str:
+    if request.app.state.settings.trust_proxy_headers:
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            try:
+                return str(ipaddress.ip_address(real_ip))
+            except ValueError:
+                pass
+        forwarded = request.headers.get("x-forwarded-for", "")
+        for candidate in reversed([part.strip() for part in forwarded.split(",") if part.strip()]):
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+    return request.client.host if request.client else "unknown"
+
+
 async def auth_limit(request, operation, email):
     limiter = request.app.state.limits
-    ip = request.client.host if request.client else "unknown"
+    ip = client_ip(request)
     if not await limiter.take(f"auth:{operation}:ip:{ip}", 60, 300):
         raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
     if not await limiter.take(f"auth:{operation}:email:{digest(email)}", 12, 300):
