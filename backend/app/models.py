@@ -164,7 +164,7 @@ class GenerateInput(TurnInput):
 
 
 class BrowserTurnInput(TurnInput):
-    device: Literal["wasm", "webgpu", "ollama"] = "wasm"
+    device: Literal["wasm", "webgpu", "ollama", "pc"] = "wasm"
     model: ModelID = "gemma-3-270m"
 
     @property
@@ -173,8 +173,8 @@ class BrowserTurnInput(TurnInput):
 
     @model_validator(mode="after")
     def validate_browser_device(self):
-        if self.device == "ollama":
-            if "model" not in self.model_fields_set or "/" in self.model or self.model.endswith(("-cloud", ":cloud")):
+        if self.device in ("ollama", "pc"):
+            if "model" not in self.model_fields_set or "/" in self.model or self.model.lower().endswith(("-cloud", ":cloud")):
                 raise ValueError("Choose an installed local Ollama model.")
             return self
         if self.model not in BROWSER_MODELS:
@@ -196,6 +196,27 @@ class ReplyTiming(Input):
     prepare_ms: int = Field(ge=0, le=3_600_000)
     generate_ms: int = Field(ge=0, le=3_600_000)
     limited: bool = False
+
+
+class ComparisonInput(Input):
+    id: UUID
+    conversation_id: UUID | None = None
+    project_id: UUID | None = None
+    prompt: str = Field(min_length=1, max_length=4000)
+    answer: str = Field(min_length=1, max_length=40000)
+    source: Literal["browser", "ollama"]
+    model: ModelID
+    timing: ReplyTiming
+
+    @model_validator(mode="after")
+    def validate_choice(self):
+        if self.conversation_id and self.project_id:
+            raise ValueError("Choose an existing conversation or a project for a new chat.")
+        if self.source == "browser" and self.model not in BROWSER_MODELS:
+            raise ValueError("Choose a supported browser model.")
+        if self.source == "ollama" and ("/" in self.model or self.model.lower().endswith(("-cloud", ":cloud"))):
+            raise ValueError("Choose an installed local model.")
+        return self
 
 
 class BrowserReplyInput(Input):

@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.responses import JSONResponse
 
-from . import auth, chat, external, providers, workspace
+from . import auth, chat, external, pc, providers, workspace
 from .config import Settings
 from .db import make_pool, migrate, one
 from .limits import Limits
@@ -174,6 +174,6 @@ def create_app(settings=None, *, embedder=None, transport=None):
             await request.app.state.limits.redis.ping()
         return {"status": "ok"}
 
-    for router in (auth.router, providers.router, workspace.router, chat.router, external.router):
+    for router in (auth.router, providers.router, workspace.router, chat.router, external.router, pc.router):
         app.include_router(router)
     return app

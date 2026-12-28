@@ -80,12 +80,12 @@ async function ensureOk(response: Response) {
   throw new ApiError(response.status, explanation || `Request failed (${response.status}).`);
 }
 
-export async function api<T>(path: string, method = "GET", payload?: unknown): Promise<T> {
+export async function api<T>(path: string, method = "GET", payload?: unknown, signal?: AbortSignal): Promise<T> {
   const form = payload instanceof FormData;
   const headers: Record<string, string> = { "X-Workspace-Request": "1" };
   if (payload !== undefined && !form) headers["Content-Type"] = "application/json";
   const response = await fetch(`/api${path}`, {
-    method, headers, cache: "no-store",
+    method, headers, cache: "no-store", signal,
     body: payload === undefined ? undefined : form ? payload : JSON.stringify(payload),
   });
   await ensureOk(response);

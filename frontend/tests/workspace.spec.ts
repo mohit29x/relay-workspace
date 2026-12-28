@@ -355,6 +355,20 @@ test("offers local Ollama when the Relay server has no Ollama connection", async
   await page.getByRole("button", { name: "Connect local Ollama" }).click();
   await expect(page.getByText(/allow local network access/)).toBeVisible();
   await expect(page.getByLabel("Local model")).toHaveCount(0);
+  await expect(page.getByText(/couldn’t reach Ollama on this device/)).toBeVisible();
+  await page.route("http://127.0.0.1:11434/api/tags", (route) => route.fulfill({ json: { models: [] } }));
+  await page.getByRole("button", { name: "Connect local Ollama" }).click();
+  await expect(page.getByText(/no installed local models/)).toBeVisible();
+  await expect(page.locator('optgroup[label="In this browser"]')).toHaveCount(1);
+  await page.evaluate(() => {
+    class WorkerStub extends EventTarget {
+      postMessage() { this.dispatchEvent(new MessageEvent("message", { data: { type: "ready" } })); }
+      terminate() {}
+    }
+    Object.defineProperty(window, "Worker", { value: WorkerStub });
+  });
+  await page.getByRole("button", { name: "Use Browser AI instead" }).click();
+  await expect(page.getByLabel("Model source")).toHaveValue(defaultBrowserModel);
 });
 
 test("connects to loopback only on request, compares models and saves a local reply", async ({ page }) => {
@@ -401,15 +415,69 @@ test("connects to loopback only on request, compares models and saves a local re
   await expect(reply).toContainText("Load 0.05 s");
   expect(calls[2].options.num_predict).toBe(512);
   await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeEnabled();
+  await picker.click();
+  await page.getByRole("button", { name: "Compare models" }).click();
+  await dialog.getByLabel("Prompt").fill("Choose one");
+  await dialog.getByRole("button", { name: "Compare", exact: true }).click();
+  await dialog.getByRole("article", { name: "alpha" }).getByRole("button", { name: "Use this answer" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("article", { name: "Your message" }).last()).toHaveText(/Choose one/);
+  await expect(reply).toHaveCount(2);
+  await expect(reply.last()).toContainText("alpha answer");
+  await expect(reply.last()).not.toContainText("beta answer");
+  await expect(picker).toContainText("alpha");
+  await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeEnabled();
   await page.reload();
-  await expect(reply).toContainText("Limit reached");
-  await expect(page.getByLabel("Reply timing")).toHaveCount(1);
+  await expect(reply.last()).toContainText("alpha answer");
+  await expect(reply.last()).toContainText("Limit reached");
+  await expect(page.getByLabel("Reply timing")).toHaveCount(2);
   expect(checks).toBe(1);
   await page.getByLabel("Model and provider selection").click();
   await page.getByRole("button", { name: "Connect local Ollama" }).click();
   await expect(source).toHaveValue("alpha");
   await page.getByRole("button", { name: "Disconnect local Ollama" }).click();
   await expect(source).toHaveCount(0);
+});
+
+test("pairs a PC, uses it from another browser and revokes its access", async ({ page, browser }) => {
+  await register(page, "PC");
+  const picker = page.getByLabel("Model and provider selection");
+  await picker.click();
+  await page.getByRole("button", { name: "Pair my PC" }).click();
+  const code = await page.getByLabel("Pairing code").inputValue();
+  const headers = { "X-Workspace-Request": "1", Authorization: `Bearer ${code}` };
+  const pairing = await page.request.post("/api/pc/connect", { headers, data: { models: ["qwen:1b"] } });
+  expect(pairing.status()).toBe(200);
+  headers.Authorization = `Bearer ${(await pairing.json()).token}`;
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(page.getByText("PC online")).toBeVisible();
+  const phone = await browser.newContext({ storageState: await page.context().storageState(), viewport: { width: 360, height: 700 } });
+  try {
+    const remote = await phone.newPage();
+    await remote.goto(page.url());
+    await remote.getByLabel("Model and provider selection").click();
+    await remote.getByLabel("Model source").selectOption("pc");
+    await expect(remote.getByLabel("PC model")).toHaveValue("qwen:1b");
+    await remote.getByLabel("Model and provider selection").click();
+    await remote.getByLabel("Message Relay").fill("Hello from another device");
+    const started = remote.waitForResponse((response) => response.url().endsWith("/browser"));
+    await remote.getByRole("button", { name: "Send message" }).click();
+    const turn = await (await started).json();
+    const work = await (await page.request.post("/api/pc/poll", { headers })).json();
+    expect(work.id).toBe(turn.generation_id);
+    expect(work.job.model).toBe("qwen:1b");
+    const result = await page.request.post(`/api/pc/result/${work.id}`, { headers, data: { content: "Hello from the PC" } });
+    expect(result.status()).toBe(204);
+    const reply = remote.getByRole("article", { name: "Assistant response" });
+    await expect(reply).toContainText("Hello from the PC");
+    await remote.reload();
+    await expect(reply).toContainText("Hello from the PC");
+    await page.getByRole("button", { name: "Unpair PC" }).click();
+    await expect(page.getByRole("button", { name: "Pair my PC" })).toBeVisible();
+    expect((await page.request.post("/api/pc/poll", { headers })).status()).toBe(401);
+  } finally {
+    await phone.close();
+  }
 });
 
 test("streams an Ollama response and keeps the conversation after reload", async ({ page }) => {

@@ -88,6 +88,24 @@ ALTER TABLE browser_generations ADD COLUMN IF NOT EXISTS provider text NOT NULL 
 CREATE INDEX IF NOT EXISTS browser_generations_conversation ON browser_generations(conversation_id);
 CREATE INDEX IF NOT EXISTS browser_generations_user_message ON browser_generations(user_message_id);
 
+CREATE TABLE IF NOT EXISTS pc_links (
+    user_id uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    code_hash text UNIQUE,
+    code_expires timestamptz,
+    token_hash text UNIQUE,
+    seen_at timestamptz,
+    models jsonb NOT NULL DEFAULT '[]'::jsonb
+);
+
+CREATE TABLE IF NOT EXISTS pc_jobs (
+    id uuid PRIMARY KEY REFERENCES browser_generations(id) ON DELETE CASCADE,
+    user_id uuid NOT NULL REFERENCES pc_links(user_id) ON DELETE CASCADE,
+    payload bytea,
+    response bytea,
+    expires_at timestamptz NOT NULL DEFAULT now() + interval '3 minutes'
+);
+CREATE INDEX IF NOT EXISTS pc_jobs_owner ON pc_jobs(user_id, expires_at);
+
 CREATE TABLE IF NOT EXISTS providers (
     id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,

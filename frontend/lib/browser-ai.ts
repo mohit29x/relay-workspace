@@ -29,6 +29,18 @@ type BrowserStatus = "complete" | "stopped" | "interrupted";
 type BrowserReply = { status: BrowserStatus; message: Message | null; notice?: string };
 export const continuePrompt = "Continue from where you left off. Add only new information.";
 
+async function waitForPC(id: string, signal: AbortSignal) {
+  for (;;) {
+    const reply = await api<{ content: string; limited: boolean; load_ms: number } | null>(
+      `/pc/jobs/${id}`, "GET", undefined, signal);
+    if (reply) {
+      if (!reply.content) throw new Error("Your PC could not generate an answer. Check Ollama on your PC.");
+      return reply;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 1200));
+  }
+}
+
 export function supportsBrowserAI() {
   return typeof Worker !== "undefined" && typeof WebAssembly !== "undefined"
     && typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function";
@@ -119,7 +131,7 @@ export class BrowserModel {
 }
 
 export async function generateInBrowser(
-  model: BrowserModel | string, device: BrowserDevice | "ollama", threadId: string | null, projectId: string | null,
+  model: BrowserModel | string, device: BrowserDevice | "ollama" | "pc", threadId: string | null, projectId: string | null,
   payload: Turn, loadMs: number, continuing: boolean, signal: AbortSignal, emit: (event: StreamEvent) => void,
 ) {
   signal.throwIfAborted();
@@ -175,7 +187,12 @@ export async function generateInBrowser(
       const repeated = opening.slice(0, shared).match(/^.*[.!?](?=\s|$)/s)?.[0];
       append(repeated ? candidate.slice(repeated.length).trimStart() : buffered);
     };
-    if (typeof model === "string") {
+    if (device === "pc") {
+      const result = await waitForPC(turn.generation_id, timed);
+      receive(result.content);
+      timing.limited = result.limited;
+      timing.load_ms = result.load_ms;
+    } else if (typeof model === "string") {
       const result = await generateLocally(model, prompts, turn.max_output_tokens, timed, receive);
       timing.limited = result.limited;
       timing.load_ms = result.load_ms;
@@ -193,7 +210,7 @@ export async function generateInBrowser(
     }
   }
 
-  timing.generate_ms = Math.max(0, Math.round(performance.now() - generating) - (device === "ollama" ? timing.load_ms : 0));
+  timing.generate_ms = Math.max(0, Math.round(performance.now() - generating) - (typeof model === "string" ? timing.load_ms : 0));
   const replyPath = `/conversations/${targetId}/browser/${turn.generation_id}`;
   const reply = { status, content, timing };
   let finished: BrowserReply;

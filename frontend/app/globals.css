@@ -193,6 +193,7 @@ kbd { font: 11px/1 var(--font-body); padding: 4px 5px; border: 1px solid var(--l
 .comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .comparison-grid article { min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow-wrap: anywhere; }
 .comparison-grid article small { display: block; margin: 5px 0 12px; color: var(--muted); }
+.comparison-grid article .button { margin-top: 14px; }
 .comparison-grid select { min-width: 0; }
 .message-status { display: inline-block; color: var(--warning); font-size: 12px; margin-top: 8px; }
 .markdown-content { color: var(--text); font-size: 15px; line-height: 1.72; overflow-wrap: anywhere; }
@@ -242,7 +243,7 @@ button.attachment-chip:hover { border-color: var(--accent); color: var(--text); 
 .popover-content > button { display: flex; text-align: left; align-items: center; width: 100%; gap: 8px; white-space: nowrap; padding: 8px; background: transparent; border: 0; color: var(--text); border-radius: 6px; }
 .popover-content > button:hover { background: var(--hover); }
 .popover-content > button:disabled { opacity: .45; }
-.model-menu { top: auto; bottom: calc(100% + 8px); width: min(282px, calc(100vw - 103px)); display: grid; gap: 11px; padding: 12px; }
+.model-menu { top: auto; bottom: calc(100% + 8px); width: min(282px, calc(100vw - 103px)); display: grid; gap: 11px; padding: 12px; max-height: 60dvh; overflow-y: auto; }
 .model-menu > label { display: grid; gap: 5px; font-size: 13px; font-weight: 650; }
 .model-menu > .settings-toggle { display: flex; padding: 0; border: 0; }
 .browser-model-hint { color: var(--muted); font-size: 12px; line-height: 1.45; }
@@ -348,6 +349,7 @@ button.row-link:hover strong { color: var(--accent); }
 .dialog-head h2 { font-size: 21px; letter-spacing: -.04em; overflow-wrap: anywhere; }
 .dialog-head p { color: var(--muted); margin-top: 4px; }
 .editor-form { display: grid; gap: 12px; }
+.editor-form code { overflow-wrap: anywhere; }
 .editor-form label, .auth-form label, .settings-card label:not(.settings-toggle) { display: grid; gap: 5px; font-size: 13px; font-weight: 650; }
 .editor-form label small { color: var(--muted); font-weight: 400; }
 .editor-form .check-label { display: flex; align-items: center; gap: 8px; }
@@ -386,7 +388,7 @@ button.row-link:hover strong { color: var(--accent); }
   .chat-welcome { width: calc(100% - 28px); }
   .message-list { width: calc(100% - 28px); }
   .composer-dock { padding: 8px 10px 12px; }
-  .model-menu { width: min(282px, calc(100vw - 128px)); max-height: 60dvh; overflow-y: auto; }
+  .model-menu { width: min(282px, calc(100vw - 128px)); }
   .model-menu select, .model-popover, .model-popover summary span { min-width: 0; }
   .comparison-grid { grid-template-columns: minmax(0, 1fr); }
   .composer-actions { gap: 3px; }

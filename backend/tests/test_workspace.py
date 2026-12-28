@@ -685,6 +685,112 @@ def test_context_transfer_isolation_and_usage():
     run(exercise())
 
 
+def test_comparison_is_atomic_owned_and_idempotent():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+            ):
+                await register(owner, "Comparison owner")
+                await register(other, "Other account")
+                endpoint = "/api/conversations/comparison"
+                choice = {"id": str(uuid4()), "prompt": "Question", "answer": "Chosen answer",
+                          "model": "gemma-3-270m", "source": "browser",
+                          "timing": {"load_ms": 10, "prepare_ms": 0, "generate_ms": 50, "limited": False}}
+                assert (await owner.post(endpoint, json={**choice, "answer": "  "})).status_code == 422
+                assert (await owner.post(endpoint, json={**choice, "model": "unknown"})).status_code == 422
+                thread = response_json(await owner.post(endpoint, json=choice))
+                assert response_json(await owner.post(endpoint, json=choice))["id"] == thread["id"]
+                assert (await owner.post(endpoint, json={**choice, "answer": "Other answer"})).status_code == 409
+                assert len(response_json(await owner.get("/api/conversations"))) == 1
+                path = "/api/conversations/" + thread["id"]
+                messages = response_json(await owner.get(path))["messages"]
+                assert [item["content"] for item in messages] == ["Question", "Chosen answer"]
+                assert messages[-1]["model"] == "Gemma 3 270M" and messages[-1]["timing"] == choice["timing"]
+                second = {**choice, "id": str(uuid4()), "conversation_id": thread["id"], "source": "ollama",
+                          "model": "qwen:1b"}
+                assert (await other.post(endpoint, json=second)).status_code == 404
+                assert (await owner.post(path + "/browser", json={"content": "New turn"})).status_code == 201
+                assert (await owner.post(endpoint, json=second)).status_code == 409
+                await owner.post(path + "/stop")
+                assert (await owner.post(endpoint, json=second)).status_code == 200
+                saved = response_json(await owner.get(path))["messages"]
+                assert len(saved) == 5 and saved[-1]["provider"] == "Ollama on this device"
+
+    run(exercise())
+
+
+def test_paired_pc_is_owner_scoped_and_revocable():
+    async def exercise():
+        app = create_app(integration_settings())
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with (
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as owner,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as other,
+                httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers=HEADERS) as agent,
+            ):
+                user = await register(owner, "PC owner")
+                await register(other, "Other account")
+                request = {"device": "pc", "model": "qwen:1b", "content": "Private context", "reply_length": "quick"}
+                assert (await agent.post("/api/pc/pair")).status_code == 401
+                assert (await owner.post("/api/conversations/browser", json=request)).status_code == 409
+                expired = response_json(await owner.post("/api/pc/pair"))["code"]
+                async with app.state.db.connection() as conn:
+                    await conn.execute("UPDATE pc_links SET code_expires = now() WHERE user_id = %s", (user["id"],))
+                assert (await agent.post("/api/pc/connect", headers={"Authorization": "Bearer " + expired},
+                                         json={"models": ["qwen:1b"]})).status_code == 401
+                code = response_json(await owner.post("/api/pc/pair"))["code"]
+                auth = {"Authorization": "Bearer " + code}
+                models = {"models": ["qwen:1b"]}
+                assert (await agent.post("/api/pc/connect", headers=auth, json={"models": ["x:cloud"]})).status_code == 422
+                token = response_json(await agent.post("/api/pc/connect", headers=auth, json=models))["token"]
+                assert (await agent.post("/api/pc/connect", headers=auth, json=models)).status_code == 401
+                agent.headers["Authorization"] = "Bearer " + token
+                assert response_json(await owner.get("/api/pc")) == {**models, "online": True}
+                assert response_json(await other.get("/api/pc")) is None
+                assert (await agent.get("/api/conversations")).status_code == 401
+                assert (await other.post("/api/conversations/browser", json=request)).status_code == 409
+                assert (await owner.post("/api/conversations/browser", json={**request, "model": "other"})).status_code == 409
+                turn = response_json(await owner.post("/api/conversations/browser", json=request), 201)
+                path = "/api/conversations/" + turn["conversation"]["id"]
+                job_id = turn["generation_id"]
+                assert turn["provider"] == "Ollama on my PC"
+                assert (await other.get("/api/pc/jobs/" + job_id)).status_code == 404
+                async with app.state.db.connection() as conn:
+                    row = await one(conn, "SELECT payload FROM pc_jobs WHERE id = %s", (job_id,))
+                    assert b"Private context" not in bytes(row["payload"])
+                task = response_json(await agent.post("/api/pc/poll"))
+                assert task["id"] == job_id and task["job"]["limit"] == 128
+                assert task["job"]["messages"][-1]["content"] == request["content"]
+                assert response_json(await agent.post("/api/pc/poll")) is None
+                assert (await other.post("/api/pc/result/" + job_id, json={"content": "Invalid"})).status_code == 401
+                assert (await agent.post("/api/pc/result/" + job_id, json={"content": "Answer"})).status_code == 204
+                assert response_json(await owner.get("/api/pc/jobs/" + job_id))["content"] == "Answer"
+                reply = {"status": "complete", "content": "Answer"}
+                assert response_json(await owner.put(path + "/browser/" + job_id, json=reply))["message"]["content"] == "Answer"
+                assert (await owner.get("/api/pc/jobs/" + job_id)).status_code == 404
+                turn = response_json(await owner.post(path + "/browser", json=request), 201)
+                assert (await owner.post(path + "/stop")).status_code == 200
+                assert response_json(await agent.post("/api/pc/poll")) is None
+                async with app.state.db.connection() as conn:
+                    await conn.execute("UPDATE pc_links SET seen_at = now() - interval '1 minute' WHERE user_id = %s",
+                                       (user["id"],))
+                assert not response_json(await owner.get("/api/pc"))["online"]
+                assert (await owner.post(path + "/browser", json=request)).status_code == 409
+                await agent.post("/api/pc/poll")
+                pending = response_json(await owner.post(path + "/browser", json=request), 201)
+                assert (await owner.delete("/api/pc")).status_code == 204
+                assert (await agent.post("/api/pc/poll")).status_code == 401
+                assert not response_json(await owner.get(path))["generation_active"]
+                assert (await owner.get("/api/pc/jobs/" + pending["generation_id"])).status_code == 404
+
+    run(exercise())
+
+
 def test_first_browser_turn_creates_one_owned_conversation():
     async def exercise():
         app = create_app(integration_settings())

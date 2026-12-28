@@ -17,12 +17,12 @@ import { installedModels } from "@/lib/local-ollama";
 import { browserModels, defaultBrowserModel, isBrowserModelId, type BrowserModelId } from "@/lib/browser-models";
 import type { TransferKind } from "@/lib/external";
 import { Button } from "./ui/button";
-import { Textarea } from "./ui/input";
+import { Input, Textarea } from "./ui/input";
 import { Confirm, FormError, Mark, Modal, Spinner } from "./shared";
 import { acceptedFiles, DocumentPreview } from "./panels";
 import { RenameForm } from "./forms";
 import { PromptTemplates } from "./prompt-templates";
-import { CompareModels } from "./compare-models";
+import { CompareModels, type ComparisonChoice } from "./compare-models";
 
 type Props = {
   user: User; threadId: string | null; project?: Project; providers: Provider[]; revision: number;
@@ -100,6 +100,11 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const [chosenLength, setLength] = useState<ReplyLength | undefined>(undefined);
   const [installed, setInstalled] = useState<string[]>([]);
   const [directModel, setDirectModel] = useState("");
+  const [pc, setPC] = useState<{ models: string[]; online: boolean } | null>(null);
+  const [usingPC, setUsingPC] = useState(false);
+  const [pairCode, setPairCode] = useState("");
+  const [pcBusy, setPCBusy] = useState(false);
+  const [pcError, setPCError] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [connectionError, setConnectionError] = useState("");
   const [compareOpen, setCompareOpen] = useState(false);
@@ -141,7 +146,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   const onDevice = browserSelected || Boolean(directModel);
   const localOnly = onDevice || (!automatic && selected?.kind === "ollama");
   const length = chosenLength ?? (localOnly ? "quick" : undefined);
-  const canSend = browserSelected ? supportsBrowserAI() : Boolean(directModel || (automatic ? activeProviders.length : selectedModel));
+  const canSend = usingPC ? Boolean(pc?.online && pc.models.includes(directModel))
+    : browserSelected ? supportsBrowserAI() : Boolean(directModel || (automatic ? activeProviders.length : selectedModel));
   const remote = detail?.generation_active && !busy;
   const locked = busy || Boolean(remote);
   const messages = detail?.messages || [];
@@ -150,7 +156,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     provider.name === lastMessage?.provider && provider.models.some((model) => model.id === lastMessage?.model));
   const canContinue = !draft && !pending.length && lastMessage?.role === "assistant" && Boolean(lastMessage.timing?.limited) && (
     browserSelected ? lastMessage.provider === "Browser AI" && lastMessage.model === browserInfo.name :
-    directModel ? lastMessage.provider === "Ollama on this device" && lastMessage.model === directModel :
+    directModel ? lastMessage.provider === (usingPC ? "Ollama on my PC" : "Ollama on this device") &&
+      lastMessage.model === directModel :
     Boolean(continuationProvider && (automatic || selected?.id === continuationProvider.id)));
   const title = detail?.conversation.title || "New chat";
 
@@ -250,9 +257,10 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     }
   }
 
-  function selectBrowserModel(id: BrowserModelId | null) {
+  function selectBrowserModel(id: BrowserModelId | null, preload = true) {
     if (working.current || (id === browserSelection && !directModel)) return;
     setDirectModel("");
+    setUsingPC(false);
     preparation.current?.controller.abort();
     preparation.current = null;
     browserModel.current?.close();
@@ -262,7 +270,37 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     setBrowserLoading("");
     window.localStorage.setItem(browserPreference, id ?? "false");
     setError("");
-    if (id) preloadBrowserModel(id);
+    if (id && preload) preloadBrowserModel(id);
+  }
+
+  async function refreshPC() {
+    try {
+      const status = await api<typeof pc>("/pc");
+      setPC(status);
+      setPCError("");
+      if (usingPC && !status) selectBrowserModel(null);
+    } catch (cause) { setPCError(errorText(cause)); }
+  }
+
+  async function pairPC() {
+    setPCBusy(true);
+    setPCError("");
+    try {
+      const { code } = await api<{ code: string }>("/pc/pair", "POST");
+      setPairCode(code);
+    } catch (cause) { setPCError(errorText(cause)); }
+    finally { setPCBusy(false); }
+  }
+
+  async function unpairPC() {
+    setPCBusy(true);
+    try {
+      await api("/pc", "DELETE");
+      if (usingPC) selectBrowserModel(null);
+      setPC(null);
+      setPCError("");
+    } catch (cause) { setPCError(errorText(cause)); }
+    finally { setPCBusy(false); }
   }
 
   async function connectOllama() {
@@ -270,16 +308,48 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     setConnectionError("");
     try {
       const names = await installedModels(AbortSignal.timeout(15_000));
-      if (!names.length) throw new Error("No local models found. Install a model in Ollama and try again.");
+      if (!names.length) throw new Error("Ollama is running on this device, but it has no installed local models.");
       if (working.current) return;
       setInstalled(names);
       selectBrowserModel(null);
       setDirectModel(names[0]);
     } catch (cause) {
-      setConnectionError(cause instanceof TypeError
-        ? `Start Ollama, allow local network access, and set OLLAMA_ORIGINS to ${window.location.origin}.`
+      setConnectionError(cause instanceof TypeError || (cause instanceof DOMException && cause.name === "TimeoutError")
+        ? `Relay couldn’t reach Ollama on this device. Start Ollama here, allow local network access, and set OLLAMA_ORIGINS to ${window.location.origin}.`
         : errorText(cause));
     } finally { setConnecting(false); }
+  }
+
+  async function saveComparison(choice: ComparisonChoice) {
+    if (working.current || locked || loading) throw new Error("Wait for the current conversation to finish.");
+    working.current = true;
+    setRunning(true);
+    try {
+      const thread = await api<Thread>("/conversations/comparison", "POST", {
+        ...choice, ...(threadId ? { conversation_id: threadId } : { project_id: project?.id ?? null }),
+      });
+      const updated = await api<ThreadDetail>(`/conversations/${thread.id}`);
+      if (thread.id !== threadId) {
+        skipThread.current = thread.id;
+        setThread(thread);
+      }
+      setDetail(updated);
+      setCompareOpen(false);
+      working.current = false;
+      if (choice.source === "browser" && isBrowserModelId(choice.model)) {
+        selectBrowserModel(choice.model, false);
+      } else if (choice.source === "ollama" && installed.includes(choice.model)) {
+        selectBrowserModel(null);
+        setDirectModel(choice.model);
+      }
+      if (draft.trim() === choice.prompt && !pending.length) setDraft("");
+      setError(""); setNotice("");
+      nearBottom.current = true;
+      void refresh();
+    } finally {
+      working.current = false;
+      setRunning(false);
+    }
   }
 
   async function branch(messageId: string) {
@@ -306,7 +376,8 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
   async function run(action: Turn["action"], content?: string, messageId?: string, continuing = false) {
     if (working.current || locked || connecting || compareOpen) return;
     if (!canSend) {
-      setError(browserSelected ? "This browser cannot run Browser AI." : "Choose Browser AI or enable an AI provider.");
+      setError(usingPC ? "Your PC is offline. Check the connector and reopen the model picker."
+        : browserSelected ? "This browser cannot run Browser AI." : "Choose Browser AI or enable an AI provider.");
       return;
     }
     const local = browserSelection ? (browserModel.current ??= new BrowserModel(browserSelection)) : null;
@@ -317,7 +388,7 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
     let targetId = threadId;
     let accepted = false;
     let requestOpened = false;
-    let device: BrowserDevice | "ollama" = "ollama";
+    let device: BrowserDevice | "ollama" | "pc" = usingPC ? "pc" : "ollama";
     let loadMs = 0;
     try {
       if (local && controller) {
@@ -531,32 +602,40 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
             <Button variant="ghost" size="icon" type="button" title="Prompt templates" aria-label="Prompt templates"
               disabled={locked || loading || branching} onClick={() => setTemplatesOpen(true)}><FileText size={17} /></Button>
             <div className="composer-divider" />
-            <details className="menu-popover model-popover">
-              <summary aria-label="Model and provider selection" title={browserSelected ? `Browser AI · ${browserInfo.name}` : undefined}>
+            <details className="menu-popover model-popover" onToggle={(event) => {
+              if (event.currentTarget.open) void refreshPC();
+            }}>
+              <summary aria-label="Model and provider selection" title={browserSelected ? `In this browser · ${browserInfo.name}`
+                : directModel ? `Ollama on ${usingPC ? "my PC" : "this device"} · ${directModel}` : undefined}>
                 {onDevice ? <Cpu size={17} /> : <GitBranch size={17} />}
                 <span>{directModel || (browserSelected ? `${browserInfo.name}${browserDevice
                   ? ` · Ready (${browserDevice === "webgpu" ? "GPU" : "CPU"})` : browserLoading ? " · Loading" : ""}`
                   : automatic ? "Auto routing" : selectedModel?.id || "Choose model")}</span><ChevronDown size={14} /></summary>
               <div className="popover-content model-menu">
-                <label>Model source<select aria-label="Model source" className="field-input" value={directModel ? "ollama" : browserSelection ?? "provider"}
+                <label>Model source<select aria-label="Model source" className="field-input" value={usingPC ? "pc" : directModel ? "ollama" : browserSelection ?? "provider"}
                   disabled={locked || connecting} onChange={(event) => {
                     const value = event.target.value;
-                    if (value === "ollama") {
+                    if (value === "pc" && pc?.online) {
+                      selectBrowserModel(null);
+                      setUsingPC(true);
+                      setDirectModel(pc.models[0]);
+                    } else if (value === "ollama") {
                       selectBrowserModel(null);
                       setDirectModel(installed[0]);
                     } else selectBrowserModel(isBrowserModelId(value) ? value : null);
                   }}>
                   <option value="provider">Connected providers</option>
+                  {pc && <option value="pc" disabled={!pc.online}>Ollama on my PC{pc.online ? "" : " (offline)"}</option>}
                   {!!installed.length && <option value="ollama">Ollama on this device</option>}
-                  <optgroup label="Browser AI">
+                  <optgroup label="In this browser">
                     {Object.entries(browserModels).map(([id, model]) => <option key={id} value={id}>
                       {model.name}{model.gpuOnly ? " (WebGPU)" : ""}
                     </option>)}
                   </optgroup>
                 </select></label>
-                {directModel ? <label>Local model<select className="field-input" value={directModel} disabled={locked}
+                {directModel ? <label>{usingPC ? "PC model" : "Local model"}<select className="field-input" value={directModel} disabled={locked}
                   onChange={(event) => setDirectModel(event.target.value)}>
-                  {installed.map((name) => <option key={name} value={name}>{name}</option>)}
+                  {(usingPC ? pc?.models : installed)?.map((name) => <option key={name} value={name}>{name}</option>)}
                 </select></label> : browserSelected ? <>
                   <small className="browser-model-hint">{canSend
                     ? `Runs on this device without an API key. First use downloads ${browserInfo.download}.`
@@ -581,12 +660,22 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
                   <button type="button" disabled={locked || connecting} onClick={() => void connectOllama()}>
                     <Cpu size={16} />{connecting ? "Checking Ollama…" : "Connect local Ollama"}
                   </button>
-                  <small className="browser-model-hint">Allow this tab to send chat context to Ollama on your PC.</small>
+                  <small className="browser-model-hint">Ollama must be running on this device.</small>
                   <FormError value={connectionError} />
+                  {connectionError && !browserSelected && supportsBrowserAI() && <button type="button"
+                    disabled={locked || connecting} onClick={() => {
+                      setConnectionError("");
+                      selectBrowserModel(defaultBrowserModel);
+                    }}>Use Browser AI instead</button>}
                 </> : <button type="button" disabled={locked} onClick={() => {
-                  setInstalled([]); setDirectModel(""); setConnectionError("");
+                  setInstalled([]); if (!usingPC) setDirectModel(""); setConnectionError("");
                 }}>Disconnect local Ollama</button>}
-                <button type="button" disabled={locked || connecting || !!browserLoading || (!supportsBrowserAI() && installed.length < 2)}
+                {pc ? <>
+                  <small className="browser-model-hint" role="status">{pc.online ? "PC online" : "PC offline. Check the connector."}</small>
+                  <button type="button" disabled={locked || pcBusy} onClick={() => void unpairPC()}>Unpair PC</button>
+                </> : <button type="button" disabled={locked || pcBusy} onClick={() => void pairPC()}>Pair my PC</button>}
+                <FormError value={pcError} />
+                <button type="button" disabled={locked || loading || connecting || !!browserLoading || (!supportsBrowserAI() && installed.length < 2)}
                   onClick={(event) => {
                     event.currentTarget.closest("details")?.removeAttribute("open");
                     browserModel.current?.close(); setBrowserDevice(null);
@@ -608,7 +697,17 @@ export function Chat({ user, threadId, project, providers, revision, setThread, 
         </form>
       </div>
     </div>
-    {compareOpen && <CompareModels installed={installed} initial={draft} length={length ?? "quick"} close={() => setCompareOpen(false)} />}
+    {pairCode && <Modal title="Pair my PC" close={() => { setPairCode(""); void refreshPC(); }}
+      description="On your PC, start Ollama and run the connector in the Relay project folder. Paste this one-time code into its terminal within five minutes. Keep the connector running.">
+      <div className="editor-form">
+        <code>{navigator.userAgent.includes("Windows") ? ".\\.venv\\Scripts\\python.exe" : "python"} scripts/relay-pc.py{window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost" ? " --local" : ""}</code>
+        <label>Pairing code<Input readOnly value={pairCode} onFocus={(event) => event.currentTarget.select()} /></label>
+        <small>Devices signed in to this account can send chat context to your PC through Relay.</small>
+        <Button onClick={() => { setPairCode(""); void refreshPC(); }}>Done</Button>
+      </div>
+    </Modal>}
+    {compareOpen && <CompareModels installed={installed} initial={draft} length={length ?? "quick"}
+      save={saveComparison} close={() => setCompareOpen(false)} />}
     {editing && <Modal title="Edit and resend" description="Resending replaces later messages and removes memories learned from the replaced turns." close={() => setEditing(null)}>
       <form className="editor-form" onSubmit={(event) => {
         event.preventDefault(); const text = String(new FormData(event.currentTarget).get("content")).trim();

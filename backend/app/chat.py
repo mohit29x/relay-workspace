@@ -9,15 +9,17 @@ from uuid import UUID, uuid4
 import httpx
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from starlette.responses import StreamingResponse
 
+from . import pc
 from .adapters import ProviderError, make_adapter
 from .auth import current_user
 from .db import many, one
 from .memory import RECENT_TURNS, build_transfer, latest_capacity, learn, summarize, tokens
-from .models import (BROWSER_MODELS, REPLY_LIMITS, BrowserReplyInput, BrowserTurnInput, ConversationInput,
-                     GenerateInput, NewBrowserTurnInput)
+from .models import (BROWSER_MODELS, REPLY_LIMITS, BrowserReplyInput, BrowserTurnInput, ComparisonInput,
+                     ConversationInput, GenerateInput, NewBrowserTurnInput, TurnInput)
 from .providers import adapter_error, cloud_models_paused, record_failure, record_success
 from .workspace import THREAD_PUBLIC, insert_conversation, require_thread
 
@@ -386,6 +388,40 @@ async def generate(thread_id: UUID, data: GenerateInput, request: Request, user=
                              headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
 
 
+@router.post("/comparison")
+async def save_comparison(data: ComparisonInput, request: Request, user=Depends(current_user)):
+    state = request.app.state
+    if not await state.limits.take(f"comparison:{user['id']}", 30):
+        raise HTTPException(429, "Wait a minute before saving another comparison.")
+    browser = data.source == "browser"
+    provider = BROWSER_PROVIDER if browser else "Ollama on this device"
+    model = BROWSER_MODELS[data.model] if browser else data.model
+    try:
+        async with state.db.connection() as conn:
+            # A retry after a lost response must not create another turn or another conversation.
+            existing = await one(conn, """
+                SELECT c.id, m.role, m.provider, m.model, m.content FROM conversations c JOIN messages m ON m.conversation_id = c.id
+                WHERE m.id = %s AND c.user_id = %s
+            """, (data.id, user["id"]))
+            if existing:
+                if (existing["role"] != "assistant" or existing["provider"] != provider or existing["model"] != model
+                        or existing["content"] != data.answer or data.conversation_id not in (None, existing["id"])):
+                    raise HTTPException(409, "This comparison already has a different saved answer.")
+                thread = await require_thread(conn, user["id"], existing["id"])
+            else:
+                new_thread = None
+                thread_id = data.conversation_id
+                if thread_id is None:
+                    new_thread = await insert_conversation(conn, user["id"], ConversationInput(project_id=data.project_id))
+                    thread_id = new_thread["id"]
+                thread, _, _, _ = await prepare(conn, user, thread_id, TurnInput(content=data.prompt), new_thread=new_thread)
+                await save_reply(conn, thread_id, data.id, data.answer, provider, model, "complete", [],
+                                 data.timing.model_dump())
+    except UniqueViolation:
+        raise HTTPException(409, "This comparison was already saved. Reload the conversation.") from None
+    return {key: thread[key] for key in THREAD_PUBLIC.split(", ")}
+
+
 @router.post("/browser", status_code=201)
 async def start_new_browser(data: NewBrowserTurnInput, request: Request, user=Depends(current_user)):
     return await prepare_browser_turn(request.app.state, user, data, project_id=data.project_id)
@@ -456,8 +492,8 @@ async def _preview_browser_context(conn, user, data, thread_id):
 
 
 async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=None):
-    on_device = data.device == "ollama"
-    provider = "Ollama on this device" if on_device else BROWSER_PROVIDER
+    on_device = data.device in ("ollama", "pc")
+    provider = {"ollama": "Ollama on this device", "pc": pc.PC_PROVIDER}.get(data.device, BROWSER_PROVIDER)
     model = data.model if on_device else BROWSER_MODELS[data.model]
     if not await state.limits.take(f"generation:{user['id']}", 30):
         raise HTTPException(429, "Try sending again in a minute.")
@@ -471,6 +507,7 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
         transfer = None
 
     async with state.db.connection() as conn:
+        link = await pc.require_online(conn, user["id"], model) if data.device == "pc" else None
         new_thread = None
         if thread_id is None:
             new_thread = await insert_conversation(conn, user["id"], ConversationInput(project_id=project_id))
@@ -502,8 +539,10 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
                 UPDATE browser_generations SET input_tokens = %s, sources = %s
                 WHERE id = %s AND status = 'pending'
             """, (context.token_count, Jsonb(context.sources), generation_id))
-        if not updated.rowcount:
-            raise HTTPException(409, "The browser response was stopped before it started.")
+            if not updated.rowcount:
+                raise HTTPException(409, "The browser response was stopped before it started.")
+            if data.device == "pc":
+                await pc.queue(conn, state.cipher, user["id"], generation_id, model, context, max_output, link)
     except Exception:
         async with state.db.connection() as conn:
             active = await one(conn, """
@@ -531,6 +570,8 @@ async def prepare_browser_turn(state, user, data, *, thread_id=None, project_id=
 
 
 async def save_browser_reply(conn, thread, run, status, content, timing=None):
+    if run["provider"] == pc.PC_PROVIDER:
+        await conn.execute("DELETE FROM pc_jobs WHERE id = %s", (run["id"],))
     latency = max(0, round((datetime.now(timezone.utc) - thread["generation_started"]).total_seconds() * 1000))
     await conn.execute("""
         INSERT INTO usage_events (id, user_id, conversation_id, provider, model, status,
